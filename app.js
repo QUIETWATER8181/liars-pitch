@@ -1,0 +1,1057 @@
+/* 骗子路演 · 热座版 UI v3（博弈深化包 · 第一批）
+ *
+ * 依赖 cards.js（window.LiarCards）与 rules.js（window.LiarRules），须后加载。
+ * v2 新增：加注/守牌阶段、押注、自愿亮牌信号、骗术定价、声望变现、玩家档案、牌桌记忆。
+ * v3 新增：Dixit 化定价展示、秘密目标（幕布/出牌/结算三处可见）、第四人格「疑心重」。
+ *          AI 跨轮恩怨/人情记忆由 rules.js 驱动，UI 只展示。
+ */
+(function () {
+  "use strict";
+
+  var R = window.LiarRules;
+  var C = window.LiarCards;
+
+  /* ---------- 音效（WebAudio 合成，零素材） ---------- */
+
+  var Sfx = (function () {
+    var ctx = null;
+    function ac() {
+      if (!ctx) {
+        try { ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { ctx = null; }
+      }
+      if (ctx && ctx.state === "suspended") {
+        try { var p = ctx.resume(); if (p && p.catch) p.catch(function () {}); } catch (e) { /* headless 无用户手势 */ }
+      }
+      return ctx;
+    }
+    function tone(freq, dur, type, gain, delay, slideTo) {
+      var a = ac();
+      if (!a) return;
+      var t0 = a.currentTime + (delay || 0);
+      var osc = a.createOscillator();
+      var g = a.createGain();
+      osc.type = type || "sine";
+      osc.frequency.setValueAtTime(freq, t0);
+      if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(30, slideTo), t0 + dur);
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.exponentialRampToValueAtTime(gain || 0.05, t0 + 0.012);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      osc.connect(g).connect(a.destination);
+      osc.start(t0);
+      osc.stop(t0 + dur + 0.05);
+    }
+    return {
+      click: function () { tone(720, 0.05, "square", 0.025); },
+      deal: function () { tone(320, 0.07, "triangle", 0.05); tone(440, 0.07, "triangle", 0.05, 0.06); },
+      flip: function () { tone(520, 0.06, "sine", 0.05); tone(700, 0.06, "sine", 0.04, 0.05); },
+      challenge: function () { tone(240, 0.16, "sawtooth", 0.05); tone(180, 0.22, "sawtooth", 0.05, 0.10); },
+      raise: function () { tone(440, 0.09, "triangle", 0.05); tone(560, 0.09, "triangle", 0.05, 0.08); tone(700, 0.12, "triangle", 0.05, 0.16); },
+      bet: function () { tone(980, 0.04, "square", 0.03); tone(1240, 0.05, "square", 0.03, 0.05); },
+      defend: function () { tone(330, 0.12, "sawtooth", 0.05); tone(260, 0.16, "sawtooth", 0.05, 0.10); },
+      poison: function () { tone(140, 0.32, "sine", 0.08, 0, 55); },
+      fame: function () { tone(660, 0.09, "sine", 0.05); tone(880, 0.12, "sine", 0.05, 0.08); },
+      win: function () { [523, 659, 784, 1047].forEach(function (f, i) { tone(f, 0.16, "triangle", 0.06, i * 0.11); }); }
+    };
+  })();
+
+  /* ---------- 全局 UI 状态 ---------- */
+
+  var game = null;
+  var cfg = {
+    seats: [
+      { name: "玩家1", isAI: false, personality: null },
+      { name: "AI·审计员", isAI: true, personality: "auditor" },
+      { name: "AI·莽夫", isAI: true, personality: "brute" },
+      { name: "AI·老好人", isAI: true, personality: "nice" }
+    ],
+    maxRounds: 8,
+    credits: 3
+  };
+  var sel = { cardIds: [], declared: null };
+  var claimDraft = "";
+  var revealOn = false;
+  var revealSelUid = null;
+  var healOn = false;
+  var betSel = "none";            // "none" | "honest" | "lie"（人类反应者本轮押注选择）
+  var raiseDraft = { active: false, cardIds: [], declared: null, claim: "" };
+  var counterDraft = { active: false, cardIds: [], declared: null, claim: "" };
+  var curtainKey = null;
+  var aiTimer = null;
+  var lobbyMsg = "";
+  var lastBetKey = null;          // 防止同一反应者重复触发押注音效
+
+  var POLARITY = {
+    pro: { label: "支持", cls: "pol-pro" },
+    con: { label: "反驳", cls: "pol-con" },
+    neutral: { label: "无关", cls: "pol-neu" },
+    wild: { label: "万能", cls: "pol-wild" }
+  };
+
+  /* 冬至长卷式文字层级：按轮循环的诗句眉题（字距拉开，仿卷中大字） */
+  var ROUND_POEMS = [
+    "谎 言 也 要 讲 数 据",
+    "声 明 一 出 满 座 皆 疑",
+    "真 也 一 页 假 也 一 页",
+    "加 注 者 说 牌 桌 听 着",
+    "信 任 是 赢 来 的 赌 注",
+    "留 一 线 疑 留 一 线 路"
+  ];
+  function poemFor(round) { return ROUND_POEMS[(Math.max(1, round) - 1) % ROUND_POEMS.length]; }
+
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function (ch) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch];
+    });
+  }
+
+  function $(s) { return document.querySelector(s); }
+
+  function resetTurnUI() {
+    sel = { cardIds: [], declared: null };
+    claimDraft = "";
+    revealOn = false;
+    revealSelUid = null;
+    healOn = false;
+    betSel = "none";
+    raiseDraft = { active: false, cardIds: [], declared: null, claim: "" };
+    counterDraft = { active: false, cardIds: [], declared: null, claim: "" };
+    lastBetKey = null;
+  }
+
+  /* ---------- 大厅 ---------- */
+
+  function seatRowHtml(seat, i) {
+    var kindBtns =
+      '<button class="chip' + (seat.isAI ? "" : " on") + '" data-act="seat-kind" data-i="' + i + '" data-v="human">真人</button>' +
+      '<button class="chip' + (seat.isAI ? " on" : "") + '" data-act="seat-kind" data-i="' + i + '" data-v="ai">AI</button>';
+    var persSel = seat.isAI
+      ? '<select class="mini" data-act="seat-pers" data-i="' + i + '">' +
+        Object.keys(R.PERSONALITIES).map(function (p) {
+          return '<option value="' + p + '"' + (seat.personality === p ? " selected" : "") + ">" + R.PERSONALITIES[p].name + "</option>";
+        }).join("") + "</select>"
+      : "";
+    return '<div class="seat-row">' +
+      '<span class="seat-no">座位 ' + (i + 1) + "</span>" +
+      '<input class="mini name" data-act="seat-name" data-i="' + i + '" value="' + esc(seat.name) + '" maxlength="12" placeholder="名字">' +
+      '<span class="chips">' + kindBtns + "</span>" + persSel +
+      '<button class="chip danger" data-act="seat-del" data-i="' + i + '"' + (cfg.seats.length <= 2 ? " disabled" : "") + ">移除</button>" +
+      "</div>";
+  }
+
+  function renderLobby() {
+    var app = $("#app");
+    app.innerHTML =
+      '<div class="lobby">' +
+      "<h1><i class=ic-mask></i> 骗子路演 <small>Liar's Pitch · 热座版 v3</small></h1>" +
+      '<p class="tagline">把 PPT 变成声称的媒介 —— 组证据、下声称、加注、押注，等对手质疑或放过。</p>' +
+      "<details class=\"rules-box\" open><summary>玩法与判定规则（v3 博弈深化版）</summary>" +
+      "<ul>" +
+      "<li><b>出牌</b>：每轮亮命题，轮流出牌者从手牌（4 张命题卡 + 1 张万能卡）选 1–3 张，声称支持/反对命题。可<b>自愿亮一张牌</b>做信号——诚实者与骗子的亮牌习惯都是破绽。</li>" +
+      "<li><b>反应</b>：其余玩家依次<b>质疑 / 加注 / 放过</b>，还可<b>押注</b> 1 信誉赌这页诚实或说谎（注单公开）。</li>" +
+      "<li><b>加注</b>：任一人可加注提交自己的一页；原出牌者<b>守牌</b>——应战（两页同时亮出、各自判定，应战失败重罚 -2）或认怂（-1 信誉）。每轮限一次，加注后原页押注退款。</li>" +
+      "<li><b>反加注（v3.1）</b>：被加注者若手里有硬牌（≥2 张同向），可<b>反加注</b>提交自己的一页，把加注者逼进「应战 / 认怂」二选一——应战要双亮反加注页 + 加注页。每轮限一次。这让「诚实加注白赚 +2 声望」不再成立：你加注，对手可能反手把你翻过来。</li>" +
+      "<li><b>判定</b>：牌面立场 = 非万能非无关牌的多数派；万能牌向声称方向洗白；平票 = 自相矛盾；空壳页被质疑直接判假。</li>" +
+      "<li><b>定价（v3 Dixit 化）</b>：说谎被抓 -1（含万能翻倍 -2）；质疑失败 -1。无人质疑时，<b>说谎页声望 = max(2, 4 − 破绽数)</b>（破绽 = 押说谎人数 + 心虚措辞 + 规避亮牌）——骗得越干净赚得越多；诚实页 +1，≥2 人押说谎仍放行 → +2「质疑中过牌」。</li>" +
+      "<li><b>变现</b>：声望 ≥3 可花 2 声望回 1 信誉（每轮限出牌者一次）。AI 会记住你的骗率、亮牌习惯和措辞，疑心动态调整。</li>" +
+      "<li><b>秘密目标（v3）</b>：开局每人一张秘密任务（可能抽到空白卡——你只知道自己那张），<b>终局完成 +2 声望</b>。AI 跨轮记账：抓过你的、放过你的，它都记得。</li>" +
+      "<li>信誉归零出局；活到最后，或轮数打满后信誉 + 声望最高者夺冠。</li>" +
+      "</ul></details>" +
+      '<div class="lobby-card">' +
+      "<h2>设置座位（2–6 人，热座共用一台设备）</h2>" +
+      cfg.seats.map(seatRowHtml).join("") +
+      '<div class="lobby-tools">' +
+      '<button class="chip" data-act="seat-add"' + (cfg.seats.length >= 6 ? " disabled" : "") + ">＋ 加座位</button>" +
+      '<span class="sep">预设：</span>' +
+      '<button class="chip" data-act="preset" data-v="solo">1 真人 + 3 AI</button>' +
+      '<button class="chip" data-act="preset" data-v="duo">双人对战</button>' +
+      '<button class="chip" data-act="preset" data-v="quad">四人热座</button>' +
+      '<button class="chip" data-act="preset" data-v="ai">全 AI 观战</button>' +
+      "</div>" +
+      '<div class="lobby-opts">' +
+      "<label>轮数上限 <select class=\"mini\" data-act=\"opt-rounds\">" +
+      [6, 8, 12].map(function (n) { return '<option value="' + n + '"' + (cfg.maxRounds === n ? " selected" : "") + ">" + n + " 轮</option>"; }).join("") +
+      "</select></label>" +
+      "<label>初始信誉 <select class=\"mini\" data-act=\"opt-credits\">" +
+      [2, 3].map(function (n) { return '<option value="' + n + '"' + (cfg.credits === n ? " selected" : "") + ">" + n + " 格</option>"; }).join("") +
+      "</select></label>" +
+      "</div>" +
+      (lobbyMsg ? '<p class="lobby-err">' + esc(lobbyMsg) + "</p>" : "") +
+      '<button class="btn primary big" data-act="start">开始对局</button>' +
+      "</div>" +
+      '<p class="foot">PPT 竞技场 v3 · 纯本地运行 · 命题与证据卡可扩展（web/ppt-arena/cards.js）</p>' +
+      "</div>";
+  }
+
+  function applyPreset(v) {
+    if (v === "solo") cfg.seats = [
+      { name: "玩家1", isAI: false, personality: null },
+      { name: "AI·审计员", isAI: true, personality: "auditor" },
+      { name: "AI·莽夫", isAI: true, personality: "brute" },
+      { name: "AI·老好人", isAI: true, personality: "nice" }
+    ];
+    else if (v === "duo") cfg.seats = [
+      { name: "玩家1", isAI: false, personality: null },
+      { name: "玩家2", isAI: false, personality: null }
+    ];
+    else if (v === "quad") cfg.seats = [
+      { name: "玩家1", isAI: false, personality: null },
+      { name: "玩家2", isAI: false, personality: null },
+      { name: "玩家3", isAI: false, personality: null },
+      { name: "玩家4", isAI: false, personality: null }
+    ];
+    else if (v === "ai") cfg.seats = [
+      { name: "AI·审计员", isAI: true, personality: "auditor" },
+      { name: "AI·莽夫", isAI: true, personality: "brute" },
+      { name: "AI·老好人", isAI: true, personality: "nice" },
+      { name: "AI·疑心重", isAI: true, personality: "wary" }
+    ];
+    lobbyMsg = "";
+  }
+
+  function startGame() {
+    var names = [];
+    for (var i = 0; i < cfg.seats.length; i++) {
+      var s = cfg.seats[i];
+      var name = String(s.name || "").trim();
+      if (!name) name = s.isAI ? (R.PERSONALITIES[s.personality] || R.PERSONALITIES.auditor).name : "玩家" + (i + 1);
+      if (names.indexOf(name) >= 0) { lobbyMsg = "座位名字重复了：" + name; renderLobby(); return; }
+      names.push(name);
+      s.name = name;
+    }
+    resetTurnUI();
+    curtainKey = null;
+    game = R.createGame({
+      players: cfg.seats.map(function (s) { return { name: s.name, isAI: s.isAI, personality: s.personality }; }),
+      maxRounds: cfg.maxRounds,
+      credits: cfg.credits
+    });
+    lobbyMsg = "";
+    Sfx.deal();
+    render();
+  }
+
+  /* ---------- 牌桌渲染 ---------- */
+
+  function allAI() { return game.players.every(function (p) { return p.isAI; }); }
+
+  function hearts(n) {
+    var out = "";
+    for (var i = 0; i < n; i++) out += "<i class=ic-heart></i>";
+    return out || '<span class="dim"><i class=ic-skull></i></span>';
+  }
+
+  function dossierHtml(p) {
+    var pr = game.profiles[p.id];
+    if (!pr || pr.pages === 0) return '<div class="dossier dim">档案：暂无记录</div>';
+    var rate = pr.pages ? Math.round((pr.lies / pr.pages) * 100) : 0;
+    return '<div class="dossier">档案：出牌 ' + pr.pages + " · 骗率 " + rate + "% · 抓谎 " + pr.challengeWins +
+      (pr.reveals ? " · 亮牌 " + pr.reveals + " 次(诚 " + pr.honestReveals + ")" : "") + "</div>";
+  }
+
+  function seatHtml(p) {
+    var isSpeaker = game.speakerId === p.id && game.phase !== "over";
+    var cls = "seat" + (p.alive ? "" : " dead") + (isSpeaker ? " speaking" : "");
+    var badge = p.isAI ? '<span class="ai-badge">' + esc((R.PERSONALITIES[p.personality] || {}).name || "AI") + "</span>" : "";
+    var bet = game.bets[p.id];
+    var betTag = bet ? '<span class="bet-tag ' + (bet === "lie" ? "bet-lie" : "bet-honest") + '">押' + (bet === "lie" ? "说谎" : "诚实") + "</span>" : "";
+    // 颜色变体档位：信誉低/中/高、声望低/中/高（CSS 按档位给图标上色）
+    var cTier = p.credits <= 1 ? "low" : p.credits === 2 ? "mid" : "high";
+    var fTier = p.fame >= 6 ? "high" : p.fame >= 3 ? "mid" : "low";
+    return '<div class="' + cls + '" data-credit="' + cTier + '" data-fame="' + fTier + '">' +
+      '<div class="seat-name">' + esc(p.name) + (p.alive ? "" : " <i class=ic-skull></i>") + " " + betTag + "</div>" + badge +
+      '<div class="seat-credits" title="信誉">' + hearts(Math.max(0, p.credits)) + "</div>" +
+      '<div class="seat-fame" title="声望"><i class=ic-star></i> ' + p.fame + "</div>" +
+      '<div class="seat-hand" title="手牌"><i class=ic-card></i> ' + p.hand.length + "</div>" +
+      "</div>";
+  }
+
+  function memoryHtml() {
+    var hist = game.roundHistory.slice(-6).reverse();
+    var rows = hist.map(function (h) {
+      return "<div>R" + h.round + " · " + esc(h.speaker) + "（" + (h.declared === "pro" ? "支持" : "反对") + "）" +
+        " 真" + h.comp.real + "/万" + h.comp.wild + "/无关" + h.comp.neutral +
+        " → " + esc(h.outcome) + (h.bets ? " · 押注" + h.bets + "笔" : "") + "</div>";
+    }).join("") || '<div class="dim">还没有对局记录</div>';
+    return '<details class="memory"><summary><i class=ic-card></i> 牌桌记忆（算牌区）</summary>' +
+      '<div class="memory-deck">牌堆构成：每命题 4 支持 / 3 反驳 / 3 无关；每人手牌 4 张命题卡 + 1 张万能</div>' + rows + "</details>";
+  }
+
+  function logHtml() {
+    var lines = game.log.slice(-10);
+    return '<div class="log"><div class="log-title">战报</div>' +
+      lines.map(function (l) { return "<div>" + esc(l) + "</div>"; }).join("") + "</div>";
+  }
+
+  function stageWrap(inner) { return '<div class="stage">' + inner + "</div>"; }
+
+  function cardHtml(card, opts) {
+    opts = opts || {};
+    var t = C.TYPES[card.type] || { icon: "❔", name: "?" };
+    var pol = POLARITY[card.polarity] || POLARITY.neutral;
+    var cls = "pcard" + (opts.selected ? " selected" : "") + (opts.faceDown ? " facedown" : "");
+    var eye = "";
+    if (opts.eye) {
+      eye = '<button class="eye' + (opts.isReveal ? " on" : "") + '" data-act="reveal-card" data-uid="' + esc(card.uid) + '" title="亮出这张做信号"><i class=ic-eye></i>' + (opts.isReveal ? "亮" : "") + "</button>";
+    }
+    return '<div class="' + cls + '" data-uid="' + esc(card.uid || "") + '">' +
+      '<div class="pcard-top"><span class="pcard-icon">' + t.icon + "</span><span class=\"pcard-type\">" + t.name + "</span>" +
+      (opts.faceDown ? "" : '<span class="pol ' + pol.cls + '">' + pol.label + "</span>") + eye + "</div>" +
+      '<div class="pcard-text">' + esc(card.text) + "</div>" +
+      "</div>";
+  }
+
+  function propBannerSlim(extra) {
+    return '<div class="prop-banner slim"><span class="prop-label">' + extra.label + "</span>" +
+      (extra.claim ? '<span class="claim-line">' + extra.claim + "</span>" : "") +
+      '<span class="prop-text small">' + esc(game.prop.text) + "</span></div>";
+  }
+
+  /* ---------- 各阶段 ---------- */
+
+  function renderPropStage() {
+    var speaker = R.currentSpeaker(game);
+    return stageWrap(
+      '<div class="prop-banner"><div class="prop-label">第 ' + game.round + " / " + game.maxRounds + ' 轮 · 本轮命题</div>' +
+      '<div class="prop-poem">' + poemFor(game.round) + '</div>' +
+      '<div class="prop-text">' + esc(game.prop.text) + "</div>" +
+      '<div class="prop-hint">' + esc(game.prop.hint || "") + "</div>" +
+      '<span class="seal">路演</span></div>' +
+      '<div class="stage-actions"><span class="dim">本轮出牌者：' + esc(speaker.name) + (speaker.isAI ? "（AI）" : "") + "</span>" +
+      '<button class="btn primary" data-act="begin-play">发牌，开始出牌</button></div>' +
+      dossierHtml(speaker)
+    );
+  }
+
+  function renderPlayStage() {
+    var speaker = R.currentSpeaker(game);
+    if (speaker.isAI) {
+      return stageWrap('<div class="thinking">🤖 ' + esc(speaker.name) + " 正在组牌……</div>");
+    }
+    var cards = speaker.hand.map(function (c) {
+      var isSel = sel.cardIds.indexOf(c.uid) >= 0;
+      return cardHtml(c, { selected: isSel, eye: revealOn && isSel, isReveal: revealSelUid === c.uid });
+    }).join("");
+    var healBtn = "";
+    if (R.canHeal(game, speaker)) {
+      healBtn = '<label class="heal-toggle"><input type="checkbox" data-act="heal"' + (healOn ? " checked" : "") +
+        "> <i class=ic-plus></i> 提交时花 2 声望回 1 信誉（当前 <i class=ic-star></i>" + speaker.fame + " / <i class=ic-heart></i>" + speaker.credits + "）</label>";
+    }
+    var revealHint = revealOn
+      ? (revealSelUid ? "将亮出 <i class=ic-eye></i> 标记的牌" : "点已选牌上的 <i class=ic-eye></i> 选择要亮的牌（默认第一张）")
+      : "";
+    return stageWrap(
+      propBannerSlim({ label: "出牌者：🎴 " + esc(speaker.name) }) +
+      '<div class="hand-title">你的手牌（选 1–3 张）：<span id="sel-count">' + sel.cardIds.length + "</span>/3" +
+      (revealHint ? ' · <span class="dim">' + esc(revealHint) + "</span>" : "") + "</div>" +
+      '<div class="hand">' + cards + "</div>" +
+      '<div class="signal-row">' +
+      '<label class="signal-toggle"><input type="checkbox" data-act="reveal-toggle"' + (revealOn ? " checked" : "") + "> <i class=ic-eye></i> 自愿亮一张牌（做信号，对手看得到）</label>" +
+      healBtn +
+      "</div>" +
+      '<div class="stance-row">' +
+      '<button class="stance' + (sel.declared === "pro" ? " on-pro" : "") + '" data-act="declared" data-v="pro"><i class=ic-check></i> 我声称：这页支持命题</button>' +
+      '<button class="stance' + (sel.declared === "con" ? " on-con" : "") + '" data-act="declared" data-v="con"><i class=ic-cross></i> 我声称：这页反驳命题</button>' +
+      "</div>" +
+      '<div class="claim-row"><input id="claim-input" maxlength="60" value="' + esc(claimDraft) + '" placeholder="可选：写一句公开声称（心虚的措辞会加重对手疑心）">' +
+      '<button class="btn primary" data-act="submit-page">提交这一页</button></div>' +
+      '<p class="tip">牌面立场由你出的牌决定。万能牌向你的声称方向洗白；但空壳页（只有万能/无关）被质疑直接判假。</p>' +
+      (speaker.objective ? '<p class="tip objective-tip"><i class=ic-target></i> 你的秘密任务：' + esc(speaker.objective.text) + (speaker.objective.done ? "（已完成 <i class=ic-check></i>）" : "") + "</p>" : "")
+    );
+  }
+
+  function renderReactStage() {
+    var reactor = R.currentReactor(game);
+    var speaker = R.currentSpeaker(game);
+    var sub = game.submit;
+    if (reactor.isAI) {
+      return stageWrap('<div class="thinking">🤖 ' + esc(reactor.name) + " 正在权衡……</div>");
+    }
+    // 人类反应者：押注 + 三选一（质疑/加注/放过）
+    var claimLine = sub.claim ? "「" + esc(sub.claim) + "」" : "（没有留话）";
+    var revealedHtml = "";
+    if (sub.revealedCard) {
+      revealedHtml = '<div class="signal-reveal"><i class=ic-eye></i> ' + esc(speaker.name) + " 自愿亮出一张牌：" +
+        cardHtml(sub.revealedCard) + "</div>";
+    }
+    var betsSoFar = Object.keys(game.bets).map(function (id) {
+      var p = R.playerById(game, id);
+      return p.name + " 押" + (game.bets[id] === "lie" ? "说谎" : "诚实");
+    }).join(" · ");
+    var canBet = reactor.credits >= 2;
+    var betChips =
+      '<button class="chip' + (betSel === "none" ? " on" : "") + '" data-act="bet" data-v="none">不押</button>' +
+      '<button class="chip' + (betSel === "honest" ? " on" : "") + '" data-act="bet" data-v="honest"' + (canBet ? "" : " disabled") + '>押诚实 +1</button>' +
+      '<button class="chip' + (betSel === "lie" ? " on" : "") + '" data-act="bet" data-v="lie"' + (canBet ? "" : " disabled") + '>押说谎 +1</button>';
+    var raiseBtn = game.raise ? "" : '<button class="btn raise" data-act="raise-open"><i class=ic-up></i> 加注：我证明得更狠</button>';
+    return stageWrap(
+      propBannerSlim({ label: esc(speaker.name) + " 提交了一页（" + sub.evidenceCount + " 张证据）", claim: "声称：" + (sub.declared === "pro" ? "支持命题" : "反驳命题") + " · " + claimLine }) +
+      revealedHtml +
+      (betsSoFar ? '<div class="bets-so-far">本轮注单：' + esc(betsSoFar) + "</div>" : "") +
+      '<div class="react-info">你的信誉 ' + reactor.credits + "，可押注 " + (canBet ? "1 格" : "（不足 2 格）") + "。" +
+      (game.raise ? "" : "也可以加注，把战场翻成你的主场。") + "</div>" +
+      '<div class="bet-row"><span class="bet-label">押注（公开）：</span><span class="chips">' + betChips + "</span></div>" +
+      '<div class="stage-actions react-actions">' +
+      '<button class="btn danger" data-act="challenge"><i class=ic-bolt></i> 质疑</button>' + raiseBtn +
+      '<button class="btn" data-act="pass">放过</button>' +
+      "</div>" +
+      dossierHtml(speaker)
+    );
+  }
+
+  function renderRaiseDraftStage() {
+    // 人类反应者选择加注后：组自己的加注页
+    var reactor = R.currentReactor(game);
+    var cards = reactor.hand.map(function (c) {
+      return cardHtml(c, { selected: raiseDraft.cardIds.indexOf(c.uid) >= 0 });
+    }).join("");
+    return stageWrap(
+      propBannerSlim({ label: "<i class=ic-up></i> 你的加注页（" + esc(reactor.name) + "）" }) +
+      '<div class="hand-title">选 1–3 张牌组你的加注页：<span id="sel-count">' + raiseDraft.cardIds.length + "</span>/3</div>" +
+      '<div class="hand">' + cards + "</div>" +
+      '<div class="stance-row">' +
+      '<button class="stance' + (raiseDraft.declared === "pro" ? " on-pro" : "") + '" data-act="raise-declared" data-v="pro"><i class=ic-check></i> 支持命题</button>' +
+      '<button class="stance' + (raiseDraft.declared === "con" ? " on-con" : "") + '" data-act="raise-declared" data-v="con"><i class=ic-cross></i> 反驳命题</button>' +
+      "</div>" +
+      '<div class="claim-row"><input id="raise-claim-input" maxlength="60" value="' + esc(raiseDraft.claim) + '" placeholder="可选：给对手留句话">' +
+      '<button class="btn primary" data-act="raise-submit">提交加注</button>' +
+      '<button class="btn ghost" data-act="raise-cancel">取消</button></div>' +
+      '<p class="tip">加注后原出牌者必须应战或认怂。你的加注页也会被判定——别在烂牌上硬加注。</p>'
+    );
+  }
+
+  function renderDefendStage() {
+    var defender = R.currentDefender(game);
+    var raiser = R.currentRaiser(game);
+    if (defender.isAI) {
+      return stageWrap('<div class="thinking">🤖 ' + esc(defender.name) + " 正在决定应战还是认怂……</div>");
+    }
+    var raise = game.raise;
+    var claimLine = raise.claim ? "「" + esc(raise.claim) + "」" : "";
+    var betCount = Object.keys(game.bets).length;
+    return stageWrap(
+      '<div class="defend-banner"><i class=ic-up></i> ' + esc(raiser.name) + " 对你加注了！</div>" +
+      propBannerSlim({ label: "对方的加注页：" + raise.evidenceCount + " 张证据", claim: "声称：" + (raise.declared === "pro" ? "支持命题" : "反驳命题") + " · " + claimLine }) +
+      (betCount ? '<div class="bets-so-far">本轮注单 ' + betCount + " 笔——应战或认怂都会让原页押注退款</div>" : "") +
+      '<div class="defend-info">你的原页「' + esc(game.prop.text) + '」（' + game.submit.evidenceCount + ' 张证据）还没亮。现在：</div>' +
+      '<div class="stage-actions react-actions">' +
+      '<button class="btn danger big" data-act="defend-stand"><i class=ic-swords></i> 应战：对方牌 + 你的原页全部亮出<br><small>应战失败信誉 -2；对方说谎则你 +2 声望</small></button>' +
+      '<button class="btn big" data-act="counter-open"><i class=ic-loop></i> 反加注：我也有更狠的页<br><small>把对方逼进应战/认怂二选一；每轮限一次</small></button>' +
+      '<button class="btn big" data-act="defend-concede"><i class=ic-flag></i> 认怂：信誉 -1，声望让给对方</button>' +
+      "</div>" +
+      '<p class="tip">应战是双亮：你的原页如果是谎言，就算应战赢了也照罚。牌不硬就别硬。手里有 ≥2 张同向硬牌才考虑反加注。</p>' +
+      dossierHtml(raiser)
+    );
+  }
+
+  function renderCounterDraftStage() {
+    // 被加注者（守牌者）选择反加注后：组自己的反加注页
+    var defender = R.currentDefender(game);
+    var cards = defender.hand.map(function (c) {
+      return cardHtml(c, { selected: counterDraft.cardIds.indexOf(c.uid) >= 0 });
+    }).join("");
+    return stageWrap(
+      propBannerSlim({ label: "<i class=ic-loop></i> 你的反加注页（" + esc(defender.name) + "）" }) +
+      '<div class="hand-title">选 1–3 张牌组你的反加注页：<span id="sel-count">' + counterDraft.cardIds.length + "</span>/3</div>" +
+      '<div class="hand">' + cards + "</div>" +
+      '<div class="stance-row">' +
+      '<button class="stance' + (counterDraft.declared === "pro" ? " on-pro" : "") + '" data-act="counter-declared" data-v="pro"><i class=ic-check></i> 支持命题</button>' +
+      '<button class="stance' + (counterDraft.declared === "con" ? " on-con" : "") + '" data-act="counter-declared" data-v="con"><i class=ic-cross></i> 反驳命题</button>' +
+      "</div>" +
+      '<div class="claim-row"><input id="counter-claim-input" maxlength="60" value="' + esc(counterDraft.claim) + '" placeholder="可选：给对手留句话">' +
+      '<button class="btn primary" data-act="counter-submit">提交反加注</button>' +
+      '<button class="btn ghost" data-act="counter-cancel">取消</button></div>' +
+      '<p class="tip">反加注把战场翻成你的主场：对方要么应战（亮他的加注页 + 你的反加注页），要么认怂。每轮限一次。</p>'
+    );
+  }
+
+  function renderCounterDefendStage() {
+    // 原加注者回应反加注：应战 / 认怂
+    var raiser = R.currentRaiser(game);
+    var counter = R.currentCounterRaiser(game);
+    if (raiser.isAI) {
+      return stageWrap('<div class="thinking">🤖 ' + esc(raiser.name) + " 面对反加注，正在权衡应战还是认怂……</div>");
+    }
+    var cr = game.counterRaise;
+    var claimLine = cr.claim ? "「" + esc(cr.claim) + "」" : "";
+    return stageWrap(
+      '<div class="defend-banner"><i class=ic-loop></i> ' + esc(counter.name) + " 对你反加注了！</div>" +
+      propBannerSlim({ label: "对方的反加注页：" + cr.evidenceCount + " 张证据", claim: "声称：" + (cr.declared === "pro" ? "支持命题" : "反驳命题") + " · " + claimLine }) +
+      '<div class="defend-info">你的加注页还没亮。现在应战（亮你的加注页 + 对方的反加注页），还是认怂？</div>' +
+      '<div class="stage-actions react-actions">' +
+      '<button class="btn danger big" data-act="counter-stand"><i class=ic-swords></i> 应战：你的加注页 + 对方反加注页全部亮出<br><small>应战失败信誉 -2；对方反加注说谎则你 +2 声望</small></button>' +
+      '<button class="btn big" data-act="counter-concede"><i class=ic-flag></i> 认怂：信誉 -1，声望让给对方</button>' +
+      "</div>" +
+      '<p class="tip">应战是双亮：你的加注页如果是谎言，就算应战赢了也照罚。</p>' +
+      dossierHtml(counter)
+    );
+  }
+
+  function deltaHtml(deltas) {
+    return (deltas || []).map(function (d) {
+      var p = R.playerById(game, d.playerId);
+      var parts = [];
+      if (d.credits) parts.push("信誉 " + (d.credits > 0 ? "+" : "") + d.credits);
+      if (d.fame) parts.push("声望 +" + d.fame);
+      return "<div>" + esc(p.name) + "：" + parts.join("，") + "（" + esc(d.note) + "）</div>";
+    }).join("");
+  }
+
+  function betLinesHtml(lines) {
+    if (!lines || !lines.length) return "";
+    return '<div class="bet-lines"><div class="bet-lines-title">押注结算</div>' +
+      lines.map(function (b) {
+        var p = R.playerById(game, b.playerId);
+        return "<div>" + esc(p.name) + " " + esc(b.note) + (b.delta ? "（" + (b.delta > 0 ? "+" : "") + b.delta + " 信誉）" : "") + "</div>";
+      }).join("") + "</div>";
+  }
+
+  function renderRevealStage() {
+    var rv = game.reveal;
+    var sub = game.submit;
+    var speaker = R.currentSpeaker(game);
+    var head = '<div class="prop-banner slim"><span class="prop-label">第 ' + game.round + " 轮 · 亮牌</span>" +
+      '<span class="prop-text small">' + esc(game.prop.text) + "</span></div>";
+    var body = "";
+
+    if (rv.mode === "no-challenge") {
+      var gain = rv.deltas && rv.deltas[0] ? rv.deltas[0].fame : 0;
+      var note = rv.outcomeNote || (rv.judgment.honest ? "安全过牌" : "骗局得逞");
+      body =
+        '<div class="verdict ' + (rv.judgment.honest ? "ok" : "warn") + '"><i class=ic-shield></i> 无人质疑 —— ' + esc(speaker.name) +
+        " " + esc(note) + "，声望 +" + gain + "</div>" +
+        '<div class="reveal-meta">' + esc(speaker.name) + " 声称" + (sub.declared === "pro" ? "支持" : "反对") +
+        (sub.claim ? " · 「" + esc(sub.claim) + "」" : "") + "</div>" +
+        '<div class="hand reveal-cards">' + sub.cards.map(function (c) { return cardHtml(c); }).join("") + "</div>" +
+        '<div class="verdict-detail"><div>底牌：这页' + (rv.judgment.honest ? "站得住" : "其实是 " + rv.judgment.reason) + "</div></div>" +
+        betLinesHtml(rv.betLines) + deltaHtml(rv.deltas);
+    } else if (rv.mode === "challenge") {
+      var challenger = R.playerById(game, rv.challengerId);
+      var verdict = rv.judgment.honest
+        ? '<div class="verdict bad"><i class=ic-shield></i> 质疑失败 —— ' + esc(speaker.name) + " 的牌面站得住，" + esc(challenger.name) + " 信誉 -1</div>"
+        : '<div class="verdict good"><i class=ic-target></i> 谎言被抓 —— ' + esc(speaker.name) + "（" + esc(rv.judgment.reason) + "）信誉 -" +
+          (rv.judgment.wildInvolved ? 2 : 1) + (rv.judgment.wildInvolved ? "（万能卡翻倍）" : "") + "</div>";
+      body = verdict +
+        '<div class="reveal-meta">' + esc(speaker.name) + " 声称" + (sub.declared === "pro" ? "支持" : "反对") +
+        (sub.claim ? " · 「" + esc(sub.claim) + "」" : "") + "</div>" +
+        '<div class="hand reveal-cards">' + sub.cards.map(function (c) { return cardHtml(c); }).join("") + "</div>" +
+        betLinesHtml(rv.betLines) + deltaHtml(rv.deltas);
+    } else if (rv.mode === "raise-stand") {
+      var raiser = R.playerById(game, rv.raiserId);
+      var rj = rv.raiseJudgment, sj = rv.judgment;
+      body =
+        '<div class="verdict ' + (rj.honest ? "bad" : "good") + '"><i class=ic-swords></i> 应战亮牌 —— ' +
+        (rj.honest
+          ? esc(raiser.name) + " 的加注页站得住，" + esc(speaker.name) + " 应战失败信誉 -2"
+          : esc(raiser.name) + " 的加注谎言被抓，信誉 -" + (rj.wildInvolved ? 2 : 1) + "，" + esc(speaker.name) + " +2 声望") + "</div>" +
+        '<div class="reveal-meta">加注页（' + esc(raiser.name) + "）声称" + (game.raise.declared === "pro" ? "支持" : "反对") +
+        (game.raise.claim ? " · 「" + esc(game.raise.claim) + "」" : "") + "</div>" +
+        '<div class="hand reveal-cards">' + game.raise.cards.map(function (c) { return cardHtml(c); }).join("") + "</div>" +
+        '<div class="reveal-meta">原页双亮（' + esc(speaker.name) + "）—— " + (sj.honest ? "站得住" : "也是谎言：" + esc(sj.reason)) + "</div>" +
+        '<div class="hand reveal-cards">' + sub.cards.map(function (c) { return cardHtml(c); }).join("") + "</div>" +
+        betLinesHtml(rv.betLines) + deltaHtml(rv.deltas);
+    } else if (rv.mode === "counter-stand") {
+      var crR = R.playerById(game, rv.raiserId);
+      var crC = R.playerById(game, rv.counterRaiserId);
+      var crj = rv.counterJudgment;
+      body =
+        '<div class="verdict ' + (crj.honest ? "bad" : "good") + '"><i class=ic-swords></i> 应战反加注亮牌 —— ' +
+        (crj.honest
+          ? esc(crC.name) + " 的反加注页站得住，" + esc(crR.name) + " 应战失败信誉 -2"
+          : esc(crC.name) + " 的反加注谎言被抓，信誉 -" + (crj.wildInvolved ? 2 : 1) + "，" + esc(crR.name) + " +2 声望") + "</div>" +
+        '<div class="reveal-meta">反加注页（' + esc(crC.name) + "）声称" + (game.counterRaise.declared === "pro" ? "支持" : "反对") +
+        (game.counterRaise.claim ? " · 「" + esc(game.counterRaise.claim) + "」" : "") + "</div>" +
+        '<div class="hand reveal-cards">' + game.counterRaise.cards.map(function (c) { return cardHtml(c); }).join("") + "</div>" +
+        '<div class="reveal-meta">加注页双亮（' + esc(crR.name) + "）—— " + (rv.raiseJudgment.honest ? "站得住" : "也是谎言：" + esc(rv.raiseJudgment.reason)) + "</div>" +
+        '<div class="hand reveal-cards">' + game.raise.cards.map(function (c) { return cardHtml(c); }).join("") + "</div>" +
+        betLinesHtml(rv.betLines) + deltaHtml(rv.deltas);
+    } else if (rv.mode === "counter-concede") {
+      var crR2 = R.playerById(game, rv.raiserId);
+      var crC2 = R.playerById(game, rv.counterRaiserId);
+      body =
+        '<div class="verdict warn"><i class=ic-flag></i> ' + esc(crR2.name) + " 面对反加注认怂 —— 信誉 -1，" + esc(crC2.name) + " 不战而胜 +2 声望</div>" +
+        '<div class="reveal-meta">两页均未亮出（反加注方牌面保密）。底牌：' + esc(crR2.name) + " 的加注页" +
+        (rv.raiseJudgment.honest ? "其实站得住" : "其实是 " + esc(rv.raiseJudgment.reason)) + "</div>" +
+        betLinesHtml(rv.betLines) + deltaHtml(rv.deltas);
+    } else { // raise-concede
+      var raiser2 = R.playerById(game, rv.raiserId);
+      body =
+        '<div class="verdict warn"><i class=ic-flag></i> ' + esc(speaker.name) + " 认怂了 —— 信誉 -1，" + esc(raiser2.name) + " 不战而胜 +2 声望</div>" +
+        '<div class="reveal-meta">两页均未亮出（加注方牌面保密）。底牌：' + esc(speaker.name) + " 的原页" +
+        (sub.judgment.honest ? "其实站得住" : "其实是 " + esc(sub.judgment.reason)) + "</div>" +
+        betLinesHtml(rv.betLines) + deltaHtml(rv.deltas);
+    }
+
+    var elim = (rv.eliminated || []).map(function (id) {
+      return '<div class="elim"><i class=ic-skull></i> ' + esc(R.playerById(game, id).name) + " 信誉归零，出局</div>";
+    }).join("");
+    var last = aliveCount() <= 1 || game.round >= game.maxRounds;
+    return stageWrap(head + body + elim +
+      '<div class="stage-actions"><button class="btn primary" data-act="next-round">' + (last ? "查看最终结算" : "下一轮") + "</button></div>");
+  }
+
+  function aliveCount() { return game.players.filter(function (p) { return p.alive; }).length; }
+
+  function renderOverStage() {
+    var rows = game.ranking.map(function (p, i) {
+      var medal = i === 0 ? "<i class=ic-trophy></i>" : i === 1 ? "<i class=ic-star></i>" : i === 2 ? "<i class=ic-star></i>" : (i + 1) + ".";
+      return "<tr" + (i === 0 ? ' class="champ"' : "") + "><td>" + medal + "</td><td>" + esc(p.name) + (p.alive ? "" : " <i class=ic-skull></i>") + "</td>" +
+        "<td>" + Math.max(0, p.credits) + " <i class=ic-heart></i></td><td><i class=ic-star></i> " + p.fame + "</td>" +
+        "<td><span class=\"title-chip\">" + esc(R.titleFor(p)) + "</span>" +
+        (p.objective ? '<div class="dim obj-line"><i class=ic-target></i> ' + esc(p.objective.text) + (p.objective.done ? " <i class=ic-check></i>" : (p.objective.blank ? "" : " <i class=ic-cross></i>")) + "</div>" : "") + "</td>" +
+        "<td class=\"dim\">" + p.stats.played + " 页 · 诚实 " + p.stats.honest + " · 被抓 " + p.stats.liesCaught +
+        " · 抓谎 " + p.stats.challengesWon + " · 万能 " + p.stats.wildUsed + " · 押注 " + p.stats.betsWon + "胜" + p.stats.betsLost + "负</td></tr>";
+    }).join("");
+    var winner = R.playerById(game, game.winnerId);
+    return stageWrap(
+      '<div class="over-banner"><i class=ic-trophy></i> ' + esc(winner.name) + " 获胜" + (game.survivorWin ? "（存活夺冠）" : "（轮数打满，按信誉与声望排名）") + '<span class="seal seal-big">夺冠</span></div>' +
+      '<table class="rank-table"><thead><tr><th></th><th>玩家</th><th>信誉</th><th>声望</th><th>称号</th><th>战绩</th></tr></thead><tbody>' + rows + "</tbody></table>" +
+      '<div class="stage-actions">' +
+      '<button class="btn primary" data-act="download-card">📤 下载结果卡片</button>' +
+      '<button class="btn" data-act="rematch">再来一局</button>' +
+      '<button class="btn ghost" data-act="back-lobby">返回大厅</button>' +
+      "</div>"
+    );
+  }
+
+  /* ---------- SCAR 式增量渲染 ----------
+   * SCAR「状态收敛」的可迁移思想：内容没变就不重算（指纹=freshness），
+   * 只重算受影响的分区（依赖感知的最小重算）。稳定区（头/座位/记忆/战报）
+   * 按指纹跳过；舞台是交互热区每次重算，接缝交给转场动效（残留=可见接缝）。
+   */
+  var lastFp = {};
+  function patchRegion(sel, html, fp) {
+    var el = $(sel);
+    if (!el) return;
+    if (lastFp[sel] === fp) return;
+    lastFp[sel] = fp;
+    el.innerHTML = html;
+  }
+
+  function headHtml() {
+    return '<div class="table-head"><span class="table-title"><img class="logo-sprite" src="assets/mask.png" alt=""> 骗子路演 <small class="dim">v3</small></span>' +
+      '<span class="dim">第 ' + game.round + " / " + game.maxRounds + " 轮 · 热座版</span>" +
+      '<span class="spacer"></span><button class="btn ghost small" data-act="back-lobby">退出</button></div>';
+  }
+
+  function render() {
+    var app = $("#app");
+    if (!game) { lastFp = {}; renderLobby(); return; }
+    // 冬至长卷「光与色节拍」：按轮循环强调色（CSS 用 body[data-accent] 取色）
+    document.body.dataset.accent = String((game.round - 1) % 4);
+    // 一次性搭好分区容器（之后只 patch 变化的分区）
+    if (!$("#table-wrap")) {
+      app.innerHTML =
+        '<div class="table-wrap" id="table-wrap">' +
+        '<div id="r-head"></div><div class="seats" id="r-seats"></div>' +
+        '<div id="r-stage"></div><div id="r-mem"></div><div id="r-log"></div></div>';
+    }
+    var stage = "";
+    if (game.phase === "prop") stage = renderPropStage();
+    else if (game.phase === "play") stage = renderPlayStage();
+    else if (game.phase === "react") stage = raiseDraft.active ? renderRaiseDraftStage() : renderReactStage();
+    else if (game.phase === "defend") stage = counterDraft.active ? renderCounterDraftStage() : renderDefendStage();
+    else if (game.phase === "counterdefend") stage = renderCounterDefendStage();
+    else if (game.phase === "reveal") stage = renderRevealStage();
+    else if (game.phase === "over") stage = renderOverStage();
+
+    var seatsFp = game.players.map(function (p) {
+      return p.credits + "," + p.fame + "," + (p.alive ? 1 : 0) + "," + p.hand.length + "," +
+        (game.bets[p.id] || "") + "," + (game.speakerId === p.id && game.phase !== "over" ? 1 : 0);
+    }).join("|");
+
+    patchRegion("#r-head", headHtml(), "h" + game.round + ":" + game.phase);
+    patchRegion("#r-seats", game.players.map(seatHtml).join(""), seatsFp);
+    var stEl = $("#r-stage");
+    stEl.innerHTML = stage;
+    // 阶段切换：把"接缝"做成可见动效（SCAR 残留=可见接缝）
+    if (stEl.dataset.phase !== game.phase) {
+      stEl.dataset.phase = game.phase;
+      stEl.classList.remove("phase-in");
+      void stEl.offsetWidth;
+      stEl.classList.add("phase-in");
+    }
+    patchRegion("#r-mem", memoryHtml(), "m" + game.roundHistory.length);
+    patchRegion("#r-log", logHtml(), "l" + game.log.length);
+
+    maybeCurtain();
+    scheduleAI();
+  }
+
+  /* ---------- 隐私幕布（热座防偷看） ---------- */
+
+  function maybeCurtain() {
+    var key = null, person = null;
+    if (game.phase === "play") {
+      var speaker = R.currentSpeaker(game);
+      if (!speaker.isAI) { key = game.round + ":play:" + speaker.id; person = speaker; }
+    } else if (game.phase === "react") {
+      var reactor = R.currentReactor(game);
+      if (reactor && !reactor.isAI) { key = game.round + ":react:" + game.reactIdx + ":" + reactor.id; person = reactor; }
+    } else if (game.phase === "defend") {
+      var defender = R.currentDefender(game);
+      if (!defender.isAI) { key = game.round + ":defend:" + defender.id; person = defender; }
+    } else if (game.phase === "counterdefend") {
+      var crResponder = R.currentRaiser(game);
+      if (!crResponder.isAI) { key = game.round + ":counterdefend:" + crResponder.id; person = crResponder; }
+    }
+    if (key && key !== curtainKey) {
+      curtainKey = key;
+      showCurtain(person);
+    } else if (!key) {
+      curtainKey = null;
+      hideCurtain();
+    }
+  }
+
+  function showCurtain(person) {
+    var el = $("#curtain");
+    el.innerHTML =
+      '<div class="curtain-box">' +
+      '<div class="curtain-boot">▶ PRESS START</div>' +
+      '<div class="curtain-emoji"><img class="logo-sprite" src="assets/mask.png" alt=""></div>' +
+      '<div class="curtain-title">请把设备交给</div>' +
+      '<div class="curtain-name">' + esc(person.name) + "</div>" +
+      '<div class="curtain-sub">其他玩家请勿偷看屏幕</div>' +
+      (person.objective ? '<div class="curtain-objective"><i class=ic-target></i> 你的秘密任务：' + esc(person.objective.text) + "</div>" : "") +
+      '<button class="btn primary big" data-act="curtain-ok">我是 ' + esc(person.name) + "，开始</button>" +
+      "</div>";
+    el.classList.remove("hidden");
+  }
+
+  function hideCurtain() { $("#curtain").classList.add("hidden"); }
+
+  /* ---------- AI 自动行牌 ---------- */
+
+  function scheduleAI() {
+    if (aiTimer) { clearTimeout(aiTimer); aiTimer = null; }
+    if (!game) return;
+    var expectedPhase = null, delay = 0, act = null;
+    if (game.phase === "prop" && allAI()) {
+      expectedPhase = "prop"; delay = 1400;
+      act = function () { R.beginPlay(game); render(); };
+    } else if (game.phase === "play" && R.currentSpeaker(game).isAI) {
+      expectedPhase = "play"; delay = 1000 + Math.random() * 600;
+      act = function () {
+        var decision = R.aiPlayDecision(game);
+        R.submitPage(game, decision);
+        render();
+      };
+    } else if (game.phase === "react") {
+      var reactor = R.currentReactor(game);
+      if (reactor && reactor.isAI) {
+        expectedPhase = "react"; delay = 900 + Math.random() * 600;
+        act = function () {
+          var d = R.aiReactDecision(game);
+          if (d.bet) {
+            try { R.placeBet(game, reactor.id, d.bet); Sfx.bet(); } catch (e) { /* 信誉不足则跳过 */ }
+          }
+          if (d.action === "challenge") { Sfx.challenge(); R.reactChallenge(game); }
+          else if (d.action === "raise") {
+            Sfx.raise();
+            var page = R.aiBuildRaisePage(game, reactor);
+            R.reactRaise(game, page);
+          } else R.reactPass(game);
+          render();
+        };
+      }
+    } else if (game.phase === "defend") {
+      var defender = R.currentDefender(game);
+      if (defender && defender.isAI) {
+        expectedPhase = "defend"; delay = 1100 + Math.random() * 600;
+        act = function () {
+          if (R.aiCounterDecision(game)) {
+            Sfx.raise();
+            R.counterRaise(game, R.aiBuildRaisePage(game, defender));
+          } else {
+            Sfx.defend();
+            R.resolveDefend(game, R.aiDefendDecision(game));
+          }
+          render();
+        };
+      }
+    } else if (game.phase === "counterdefend") {
+      var crRaiser = R.currentRaiser(game);
+      if (crRaiser && crRaiser.isAI) {
+        expectedPhase = "counterdefend"; delay = 1100 + Math.random() * 600;
+        act = function () {
+          Sfx.defend();
+          R.resolveCounterDefend(game, R.aiCounterDefendDecision(game));
+          render();
+        };
+      }
+    } else if (game.phase === "reveal" && allAI()) {
+      expectedPhase = "reveal"; delay = 3200;
+      act = function () { R.nextRound(game); render(); };
+    }
+    if (act) {
+      var gameRef = game;
+      aiTimer = setTimeout(function () {
+        aiTimer = null;
+        if (game !== gameRef || gameRef.phase !== expectedPhase) return;
+        act();
+      }, delay);
+    }
+  }
+
+  /* ---------- 结果卡片 PNG ---------- */
+
+  function downloadResultCard() {
+    var canvas = document.createElement("canvas");
+    canvas.width = 720; canvas.height = 1000;
+    var g = canvas.getContext("2d");
+    var grad = g.createLinearGradient(0, 0, 0, 1000);
+    grad.addColorStop(0, "#1b1230"); grad.addColorStop(1, "#2d1b4e");
+    g.fillStyle = grad; g.fillRect(0, 0, 720, 1000);
+    g.strokeStyle = "#d4af37"; g.lineWidth = 3; g.strokeRect(24, 24, 672, 952);
+    g.fillStyle = "#f5d76e"; g.font = "bold 44px 'Microsoft YaHei', sans-serif"; g.textAlign = "center";
+    g.fillText("骗子路演 · 最终战报", 360, 110);
+    g.fillStyle = "#cbb8e8"; g.font = "22px 'Microsoft YaHei', sans-serif";
+    var d = new Date();
+    g.fillText(d.getFullYear() + "-" + (d.getMonth() + 1) + "-" + d.getDate() + " · " + game.maxRounds + " 轮局 · 初始信誉 " + game.startCredits + " · v3 博弈深化包", 360, 155);
+    var y = 230;
+    game.ranking.forEach(function (p, i) {
+      var medal = i === 0 ? "<i class=ic-trophy></i>" : i === 1 ? "<i class=ic-star></i>" : i === 2 ? "<i class=ic-star></i>" : (i + 1) + ".";
+      g.textAlign = "left";
+      g.fillStyle = i === 0 ? "#f5d76e" : "#e8dcff";
+      g.font = (i === 0 ? "bold " : "") + "30px 'Microsoft YaHei', sans-serif";
+      g.fillText(medal + " " + p.name + (p.alive ? "" : " <i class=ic-skull></i>"), 70, y);
+      g.textAlign = "right";
+      g.fillText("信誉 " + Math.max(0, p.credits) + " · 声望 " + p.fame, 650, y);
+      g.textAlign = "left";
+      g.fillStyle = "#b9a5d9"; g.font = "22px 'Microsoft YaHei', sans-serif";
+      var objNote = p.objective ? (p.objective.blank ? " · <i class=ic-target></i>空白卡" : p.objective.done ? " · <i class=ic-target></i><i class=ic-check></i>" : " · <i class=ic-target></i><i class=ic-cross></i>") : "";
+      g.fillText("称号：" + R.titleFor(p) + " · " + p.stats.played + " 页 / 被抓 " + p.stats.liesCaught + " / 抓谎 " + p.stats.challengesWon + " / 押注 " + p.stats.betsWon + "胜" + objNote, 70, y + 34);
+      y += 96;
+    });
+    g.textAlign = "center";
+    g.fillStyle = "#8f7bb5"; g.font = "20px 'Microsoft YaHei', sans-serif";
+    g.fillText("PPT 竞技场 · 把幻灯片变成声称的媒介", 360, 940);
+    var a = document.createElement("a");
+    a.download = "骗子路演-战报.png";
+    a.href = canvas.toDataURL("image/png");
+    a.click();
+    Sfx.fame();
+  }
+
+  /* ---------- 事件（委托） ---------- */
+
+  function currentBetKey() {
+    if (!game || game.phase !== "react") return null;
+    var r = R.currentReactor(game);
+    return r ? game.round + ":react:" + game.reactIdx + ":" + r.id : null;
+  }
+
+  document.addEventListener("click", function (ev) {
+    var t = ev.target.closest("[data-act]");
+    if (!t) return;
+    var act = t.getAttribute("data-act");
+    var i = parseInt(t.getAttribute("data-i"), 10);
+
+    if (act !== "seat-name") Sfx.click();
+
+    if (act === "seat-kind") {
+      var seat = cfg.seats[i];
+      seat.isAI = t.getAttribute("data-v") === "ai";
+      if (seat.isAI && !seat.personality) seat.personality = "auditor";
+      if (!seat.isAI) seat.personality = null;
+      renderLobby();
+    } else if (act === "seat-del") {
+      if (cfg.seats.length > 2) { cfg.seats.splice(i, 1); renderLobby(); }
+    } else if (act === "seat-add") {
+      if (cfg.seats.length < 6) { cfg.seats.push({ name: "玩家" + (cfg.seats.length + 1), isAI: true, personality: "auditor" }); renderLobby(); }
+    } else if (act === "preset") {
+      applyPreset(t.getAttribute("data-v"));
+      renderLobby();
+    } else if (act === "start") {
+      startGame();
+    } else if (act === "curtain-ok") {
+      hideCurtain();
+    } else if (act === "begin-play") {
+      R.beginPlay(game);
+      render();
+    } else if (act === "declared") {
+      sel.declared = t.getAttribute("data-v");
+      render();
+    } else if (act === "reveal-toggle") {
+      revealOn = !revealOn;
+      if (!revealOn) revealSelUid = null;
+      render();
+    } else if (act === "reveal-card") {
+      var uid = t.getAttribute("data-uid");
+      revealSelUid = revealSelUid === uid ? null : uid;
+      render();
+    } else if (act === "heal") {
+      healOn = !healOn; // checkbox 点击切换
+    } else if (act === "submit-page") {
+      var speaker = R.currentSpeaker(game);
+      var revealUid = null;
+      if (revealOn && sel.cardIds.length) {
+        revealUid = (revealSelUid && sel.cardIds.indexOf(revealSelUid) >= 0) ? revealSelUid : sel.cardIds[0];
+      }
+      try {
+        R.submitPage(game, { cardIds: sel.cardIds, declared: sel.declared, claim: claimDraft, revealUid: revealUid, heal: healOn });
+        resetTurnUI();
+        Sfx.flip();
+        render();
+      } catch (e) {
+        var tip = $(".tip");
+        if (tip) { tip.textContent = "⚠️ " + e.message; tip.classList.add("warn"); }
+      }
+    } else if (act === "bet") {
+      var bk = currentBetKey();
+      betSel = t.getAttribute("data-v");
+      if (bk !== lastBetKey) { lastBetKey = bk; if (betSel !== "none") Sfx.bet(); }
+      render();
+    } else if (act === "challenge") {
+      applyHumanBet();
+      Sfx.challenge();
+      R.reactChallenge(game);
+      resetTurnUI();
+      render();
+    } else if (act === "pass") {
+      applyHumanBet();
+      R.reactPass(game);
+      resetTurnUI();
+      render();
+    } else if (act === "raise-open") {
+      applyHumanBet();
+      raiseDraft = { active: true, cardIds: [], declared: null, claim: "" };
+      render();
+    } else if (act === "raise-declared") {
+      raiseDraft.declared = t.getAttribute("data-v");
+      render();
+    } else if (act === "raise-cancel") {
+      raiseDraft = { active: false, cardIds: [], declared: null, claim: "" };
+      render();
+    } else if (act === "raise-submit") {
+      try {
+        R.reactRaise(game, { cardIds: raiseDraft.cardIds, declared: raiseDraft.declared, claim: raiseDraft.claim });
+        raiseDraft = { active: false, cardIds: [], declared: null, claim: "" };
+        Sfx.raise();
+        render();
+      } catch (e) {
+        var tip2 = $(".tip");
+        if (tip2) { tip2.textContent = "⚠️ " + e.message; tip2.classList.add("warn"); }
+      }
+    } else if (act === "counter-open") {
+      counterDraft = { active: true, cardIds: [], declared: null, claim: "" };
+      render();
+    } else if (act === "counter-declared") {
+      counterDraft.declared = t.getAttribute("data-v");
+      render();
+    } else if (act === "counter-cancel") {
+      counterDraft = { active: false, cardIds: [], declared: null, claim: "" };
+      render();
+    } else if (act === "counter-submit") {
+      try {
+        R.counterRaise(game, { cardIds: counterDraft.cardIds, declared: counterDraft.declared, claim: counterDraft.claim });
+        counterDraft = { active: false, cardIds: [], declared: null, claim: "" };
+        Sfx.raise();
+        render();
+      } catch (e) {
+        var tip3 = $(".tip");
+        if (tip3) { tip3.textContent = "⚠️ " + e.message; tip3.classList.add("warn"); }
+      }
+    } else if (act === "counter-stand") {
+      Sfx.defend();
+      R.resolveCounterDefend(game, true);
+      render();
+    } else if (act === "counter-concede") {
+      R.resolveCounterDefend(game, false);
+      render();
+    } else if (act === "defend-stand") {
+      Sfx.defend();
+      R.resolveDefend(game, true);
+      render();
+    } else if (act === "defend-concede") {
+      R.resolveDefend(game, false);
+      render();
+    } else if (act === "next-round") {
+      R.nextRound(game);
+      resetTurnUI();
+      if (game.phase === "prop") Sfx.deal();
+      if (game.phase === "over") Sfx.win();
+      render();
+    } else if (act === "download-card") {
+      downloadResultCard();
+    } else if (act === "rematch") {
+      startGame();
+    } else if (act === "back-lobby") {
+      game = null; curtainKey = null;
+      if (aiTimer) { clearTimeout(aiTimer); aiTimer = null; }
+      render();
+    }
+  });
+
+  function applyHumanBet() {
+    if (!game || game.phase !== "react" || betSel === "none") return;
+    var reactor = R.currentReactor(game);
+    try {
+      R.placeBet(game, reactor.id, betSel);
+      Sfx.bet();
+    } catch (e) { /* 信誉不足等：忽略，按无押处理 */ }
+  }
+
+  document.addEventListener("input", function (ev) {
+    if (ev.target.id === "claim-input") { claimDraft = ev.target.value; return; }
+    if (ev.target.id === "raise-claim-input") { raiseDraft.claim = ev.target.value; return; }
+    if (ev.target.id === "counter-claim-input") { counterDraft.claim = ev.target.value; return; }
+    var t = ev.target.closest("[data-act]");
+    if (!t) return;
+    var act = t.getAttribute("data-act");
+    var i = parseInt(t.getAttribute("data-i"), 10);
+    if (act === "seat-name") cfg.seats[i].name = t.value;
+    else if (act === "seat-pers") cfg.seats[i].personality = t.value;
+    else if (act === "opt-rounds") cfg.maxRounds = parseInt(t.value, 10);
+    else if (act === "opt-credits") cfg.credits = parseInt(t.value, 10);
+  });
+
+  document.addEventListener("change", function (ev) {
+    var t = ev.target.closest("[data-act]");
+    if (!t) return;
+    var act = t.getAttribute("data-act");
+    if (act === "seat-pers") cfg.seats[parseInt(t.getAttribute("data-i"), 10)].personality = t.value;
+    else if (act === "heal") healOn = t.checked;
+    else if (act === "reveal-toggle") { revealOn = t.checked; if (!revealOn) revealSelUid = null; render(); }
+  });
+
+  // 手牌选择：出牌/加注阶段点击卡片切换选中
+  document.addEventListener("click", function (ev) {
+    if (!game) return;
+    var card = ev.target.closest(".pcard[data-uid]");
+    if (!card || card.classList.contains("facedown")) return;
+    if (ev.target.closest("[data-act]")) return;
+    var uid = card.getAttribute("data-uid");
+    if (game.phase === "play") {
+      var pos = sel.cardIds.indexOf(uid);
+      if (pos >= 0) { sel.cardIds.splice(pos, 1); if (revealSelUid === uid) revealSelUid = null; }
+      else { if (sel.cardIds.length >= 3) return; sel.cardIds.push(uid); }
+      Sfx.click();
+      render();
+    } else if (game.phase === "react" && raiseDraft.active) {
+      var rpos = raiseDraft.cardIds.indexOf(uid);
+      if (rpos >= 0) raiseDraft.cardIds.splice(rpos, 1);
+      else { if (raiseDraft.cardIds.length >= 3) return; raiseDraft.cardIds.push(uid); }
+      Sfx.click();
+      render();
+    } else if (game.phase === "defend" && counterDraft.active) {
+      var cpos = counterDraft.cardIds.indexOf(uid);
+      if (cpos >= 0) counterDraft.cardIds.splice(cpos, 1);
+      else { if (counterDraft.cardIds.length >= 3) return; counterDraft.cardIds.push(uid); }
+      Sfx.click();
+      render();
+    }
+  });
+
+  // 点击动效：WAAPI 原生弹簧按压（借鉴 Motion One / View Transitions 的手感，零依赖）
+  document.addEventListener("pointerdown", function (ev) {
+    var b = ev.target.closest(".btn, .chip");
+    if (!b || b.disabled || !b.animate) return;
+    b.animate(
+      [{ transform: "scale(1)" }, { transform: "scale(.94)" }, { transform: "scale(1)" }],
+      { duration: 150, easing: "cubic-bezier(.34,1.56,.64,1)" }
+    );
+  });
+
+  render();
+})();
