@@ -109,6 +109,9 @@ await setViewport(1000);
 await send("Page.navigate", { url });
 await sleep(900);
 
+console.log("== 大厅新手演示卡片等宽等高 ==");
+assertUniform("大厅演示", await ev(measureExpr(".demo-hand")));
+
 console.log("== 进入 1 真人 + 3 AI 的出牌手牌阶段 ==");
 await ev(`document.querySelector('[data-act="preset"][data-v="solo"]').click()`);
 await ev(`document.querySelector('[data-act="start"]').click()`);

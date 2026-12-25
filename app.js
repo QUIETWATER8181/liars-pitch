@@ -142,7 +142,7 @@
 
   function demoHtml() {
     return '<div class="demo-prop">本轮命题：「Gap year 是浪费生命」</div>' +
-      '<div class="demo-row demo-hand">' +
+      '<div class="demo-hand">' +
       demoCard("反例", "pol-con", "反驳", "某教育学者：间隔年不是人生中断，是认知重启") +
       demoCard("引用", "pol-con", "反驳", "某校友：「那一年想清楚了要什么，省下了三年弯路」") +
       demoCard("数据", "pol-neu", "无关", "某旅行平台「间隔年」专线订单同比增长 40%") +
