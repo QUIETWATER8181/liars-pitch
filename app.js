@@ -79,6 +79,7 @@
   var aiTimer = null;
   var lobbyMsg = "";
   var lastBetKey = null;          // 防止同一反应者重复触发押注音效
+  var demoTimer = null;           // 大厅新手小动画的相位定时器
 
   var POLARITY = {
     pro: { label: "支持", cls: "pol-pro" },
@@ -120,6 +121,62 @@
 
   /* ---------- 大厅 ---------- */
 
+  /* 新手引导：三步速览 + 循环小动画（纯展示，零交互成本） */
+  function demoCard(type, polCls, polLabel, text) {
+    return '<div class="pcard demo-card"><div class="pcard-top"><span class="pcard-type">' + type + "</span>" +
+      '<span class="pol ' + polCls + '">' + polLabel + "</span></div>" +
+      '<div class="pcard-text">' + text + "</div></div>";
+  }
+
+  function howtoHtml() {
+    return '<div class="howto">' +
+      '<div class="howto-head"><i class=ic-eye></i> 新手 30 秒 · 先看下面小动画，再开始</div>' +
+      '<ol class="howto-steps">' +
+      "<li><i class=ic-card></i><b>出牌声称</b>：选 1–3 张证据卡，公开声称支持/反对命题。</li>" +
+      "<li><i class=ic-bolt></i><b>对手反应</b>：可质疑、加注、放过，或押 1 信誉赌你诚实/说谎。</li>" +
+      "<li><i class=ic-eye></i><b>亮牌见分晓</b>：说谎被抓 -1 信誉；骗得干净赚声望；归零出局。</li>" +
+      "</ol>" +
+      '<div class="demo" id="demo" aria-hidden="true"></div>' +
+      "</div>";
+  }
+
+  function demoHtml() {
+    return '<div class="demo-prop">本轮命题：「Gap year 是浪费生命」</div>' +
+      '<div class="demo-row demo-hand">' +
+      demoCard("反例", "pol-con", "反驳", "某教育学者：间隔年不是人生中断，是认知重启") +
+      demoCard("引用", "pol-con", "反驳", "某校友：「那一年想清楚了要什么，省下了三年弯路」") +
+      demoCard("数据", "pol-neu", "无关", "某旅行平台「间隔年」专线订单同比增长 40%") +
+      "</div>" +
+      '<div class="demo-claim">我声称：这页支持命题</div>' +
+      '<div class="demo-row demo-react">' +
+      '<span class="chip demo-challenge">质疑</span><span class="chip">加注</span><span class="chip">放过</span><span class="chip">押说谎 +1</span>' +
+      "</div>" +
+      '<div class="demo-stamp">谎言被抓！</div>' +
+      '<div class="demo-toast"><i class=ic-heart></i> 信誉 -1</div>' +
+      '<div class="demo-cap" data-k="0">① 组 1–3 张牌，公开声称立场</div>' +
+      '<div class="demo-cap" data-k="1">② 其他人：质疑 / 加注 / 放过 / 押注</div>' +
+      '<div class="demo-cap" data-k="2">③ 亮牌：牌面与声称相反 → 说谎被抓，扣 1 信誉</div>';
+  }
+
+  function startDemo() {
+    var el = $("#demo");
+    if (!el) return;
+    el.innerHTML = demoHtml();
+    if (demoTimer) { clearTimeout(demoTimer); demoTimer = null; }
+    var phases = ["p1", "p2", "p3"];
+    var holds = { p1: 2600, p2: 2600, p3: 3600 };
+    var i = 0;
+    function step() {
+      if (!el.isConnected) { demoTimer = null; return; }
+      el.classList.remove("p1", "p2", "p3");
+      var ph = phases[i];
+      el.classList.add(ph);
+      i = (i + 1) % phases.length;
+      demoTimer = setTimeout(step, holds[ph]);
+    }
+    step();
+  }
+
   function seatRowHtml(seat, i) {
     var kindBtns =
       '<button class="chip' + (seat.isAI ? "" : " on") + '" data-act="seat-kind" data-i="' + i + '" data-v="human">真人</button>' +
@@ -144,7 +201,8 @@
       '<div class="lobby">' +
       "<h1><i class=ic-mask></i> 骗子路演 <small>Liar's Pitch · 热座版 v3</small></h1>" +
       '<p class="tagline">把 PPT 变成声称的媒介 —— 组证据、下声称、加注、押注，等对手质疑或放过。</p>' +
-      "<details class=\"rules-box\" open><summary>玩法与判定规则（v3 博弈深化版）</summary>" +
+      howtoHtml() +
+      "<details class=\"rules-box\"><summary>完整规则（v3 博弈深化版）</summary>" +
       "<ul>" +
       "<li><b>出牌</b>：每轮亮命题，轮流出牌者从手牌（4 张命题卡 + 1 张万能卡）选 1–3 张，声称支持/反对命题。可<b>自愿亮一张牌</b>做信号——诚实者与骗子的亮牌习惯都是破绽。</li>" +
       "<li><b>反应</b>：其余玩家依次<b>质疑 / 加注 / 放过</b>，还可<b>押注</b> 1 信誉赌这页诚实或说谎（注单公开）。</li>" +
@@ -180,6 +238,7 @@
       "</div>" +
       '<p class="foot">PPT 竞技场 v3 · 纯本地运行 · 命题与证据卡可扩展（web/ppt-arena/cards.js）</p>' +
       "</div>";
+    startDemo();
   }
 
   function applyPreset(v) {

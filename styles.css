@@ -128,6 +128,65 @@ h2 { font-size: 17px; margin: 0 0 10px; color: var(--cyan); }
 .rules-box ul { margin: 10px 0 4px; padding-left: 20px; color: var(--dim); }
 .rules-box b { color: var(--text); }
 
+/* ---------- 新手引导：三步速览 + 循环小动画 ---------- */
+
+.howto {
+  background: var(--panel); border: var(--px) solid var(--line-hi);
+  box-shadow: var(--px-shadow), inset 0 0 0 1px rgba(0,0,0,.5);
+  padding: var(--sp2) var(--sp3); margin-bottom: var(--sp3); position: relative;
+}
+.howto-head { color: var(--amber); font-family: var(--font-display); font-size: 15px; letter-spacing: .08em; margin-bottom: 10px; }
+.howto-head i { color: var(--cyan); }
+.howto-steps { list-style: none; margin: 0 0 12px; padding: 0; display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); }
+.howto-steps li { background: var(--ink2); border: 2px solid var(--line); padding: 8px 10px; font-size: 13px; color: var(--dim); }
+.howto-steps b { color: var(--text); }
+.howto-steps i { color: var(--cyan); margin-right: 2px; }
+
+.demo { position: relative; border: 2px dashed var(--line); background: var(--ink2); padding: 12px 12px 34px; min-height: 240px; overflow: hidden; }
+.demo .pcard { pointer-events: none; cursor: default; }
+.demo-prop { color: var(--dim); font-size: 13px; }
+.demo-prop::before { content: "▸ "; color: var(--cyan); }
+.demo-row { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
+.demo-card { min-width: 0; max-width: 220px; flex: 1; padding: 8px 10px; opacity: 0; }
+.demo-card .pcard-text { font-size: 12px; line-height: 1.45; }
+.demo-claim { display: none; margin-top: 10px; }
+.demo-react { display: none; margin-top: 10px; }
+.demo-stamp, .demo-toast { position: absolute; opacity: 0; }
+.demo-stamp {
+  left: 50%; top: 46%; transform: translate(-50%,-50%) rotate(-8deg);
+  color: var(--red); border: 3px solid var(--red); padding: 4px 14px;
+  font-family: var(--font-display); font-size: 20px; font-weight: 800; letter-spacing: .2em;
+  background: rgba(10,13,24,.72);
+}
+.demo-toast { right: 10px; top: 10px; color: var(--red); background: var(--ink2); border: 2px solid var(--red); padding: 3px 10px; font-size: 13px; font-weight: 700; }
+.demo-cap {
+  position: absolute; left: 12px; right: 12px; bottom: 8px;
+  color: var(--amber); font-size: 13px; font-family: var(--font-display); letter-spacing: .06em;
+  opacity: 0; transition: opacity .3s;
+}
+
+/* 相位：p1 发牌+声称 → p2 对手反应 → p3 亮牌惩罚，循环 */
+.demo.p1 .demo-card { opacity: 1; animation: dealIn .4s var(--ease-out) both; }
+.demo.p1 .demo-card:nth-child(2) { animation-delay: .1s; }
+.demo.p1 .demo-card:nth-child(3) { animation-delay: .2s; }
+.demo.p1 .demo-claim { display: inline-block; animation: popIn .25s var(--ease-spring) .5s both; }
+.demo.p2 .demo-card, .demo.p3 .demo-card { opacity: 1; }
+.demo.p2 .demo-claim, .demo.p3 .demo-claim { display: inline-block; }
+.demo.p2 .demo-react { display: flex; }
+.demo.p2 .demo-react .chip { animation: dealIn .3s var(--ease-out) both; }
+.demo.p2 .demo-challenge { color: var(--red); border-color: var(--red); animation: demoPulse 1s var(--ease-io) .3s 2 both; }
+.demo.p3 .demo-stamp { animation: stampIn .35s var(--ease-spring) .15s both; }
+.demo.p3 .demo-toast { animation: popIn .3s var(--ease-spring) .5s both; }
+.demo.p1 .demo-cap[data-k="0"], .demo.p2 .demo-cap[data-k="1"], .demo.p3 .demo-cap[data-k="2"] { opacity: 1; }
+@keyframes demoPulse {
+  0%,100% { transform: scale(1); box-shadow: 0 0 0 0 rgba(255,93,93,0); }
+  50% { transform: scale(1.08); box-shadow: 0 0 0 4px rgba(255,93,93,.25); }
+}
+@keyframes stampIn {
+  from { transform: translate(-50%,-50%) rotate(-8deg) scale(2.2); opacity: 0; }
+  to { transform: translate(-50%,-50%) rotate(-8deg) scale(1); opacity: 1; }
+}
+
 .lobby-card { background: var(--panel); padding: 20px 22px; }
 
 .seat-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 0; border-bottom: 2px dashed var(--line); }
