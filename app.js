@@ -394,6 +394,7 @@
       '<span class="seal">路演</span></div>' +
       '<div class="stage-actions"><span class="dim">本轮出牌者：' + esc(speaker.name) + (speaker.isAI ? "（AI）" : "") + "</span>" +
       '<button class="btn primary" data-act="begin-play">发牌，开始出牌</button></div>' +
+      '<p class="kbd-hint">快捷键 Enter 发牌开始</p>' +
       dossierHtml(speaker)
     );
   }
@@ -431,6 +432,7 @@
       '<div class="claim-row"><input id="claim-input" maxlength="60" value="' + esc(claimDraft) + '" placeholder="可选：写一句公开声称（心虚的措辞会加重对手疑心）">' +
       '<button class="btn primary" data-act="submit-page">提交这一页</button></div>' +
       '<p class="tip">牌面立场由你出的牌决定。万能牌向你的声称方向洗白；但空壳页（只有万能/无关）被质疑直接判假。</p>' +
+      '<p class="kbd-hint">快捷键 1–5 选牌 · Enter 提交</p>' +
       (speaker.objective ? '<p class="tip objective-tip"><i class=ic-target></i> 你的秘密任务：' + esc(speaker.objective.text) + (speaker.objective.done ? "（已完成 <i class=ic-check></i>）" : "") + "</p>" : "")
     );
   }
@@ -470,6 +472,7 @@
       '<button class="btn danger" data-act="challenge"><i class=ic-bolt></i> 质疑</button>' + raiseBtn +
       '<button class="btn" data-act="pass">放过</button>' +
       "</div>" +
+      '<p class="kbd-hint">快捷键 C 质疑 · R 加注 · P 放过 · B 循环押注</p>' +
       dossierHtml(speaker)
     );
   }
@@ -491,7 +494,8 @@
       '<div class="claim-row"><input id="raise-claim-input" maxlength="60" value="' + esc(raiseDraft.claim) + '" placeholder="可选：给对手留句话">' +
       '<button class="btn primary" data-act="raise-submit">提交加注</button>' +
       '<button class="btn ghost" data-act="raise-cancel">取消</button></div>' +
-      '<p class="tip">加注后原出牌者必须应战或认怂。你的加注页也会被判定——别在烂牌上硬加注。</p>'
+      '<p class="tip">加注后原出牌者必须应战或认怂。你的加注页也会被判定——别在烂牌上硬加注。</p>' +
+      '<p class="kbd-hint">快捷键 1–5 选牌 · Enter 提交 · Esc 取消</p>'
     );
   }
 
@@ -515,6 +519,7 @@
       '<button class="btn big" data-act="defend-concede"><i class=ic-flag></i> 认怂：信誉 -1，声望让给对方</button>' +
       "</div>" +
       '<p class="tip">应战是双亮：你的原页如果是谎言，就算应战赢了也照罚。牌不硬就别硬。手里有 ≥2 张同向硬牌才考虑反加注。</p>' +
+      '<p class="kbd-hint">快捷键 S 应战 · K 认怂 · R 反加注</p>' +
       dossierHtml(raiser)
     );
   }
@@ -536,7 +541,8 @@
       '<div class="claim-row"><input id="counter-claim-input" maxlength="60" value="' + esc(counterDraft.claim) + '" placeholder="可选：给对手留句话">' +
       '<button class="btn primary" data-act="counter-submit">提交反加注</button>' +
       '<button class="btn ghost" data-act="counter-cancel">取消</button></div>' +
-      '<p class="tip">反加注把战场翻成你的主场：对方要么应战（亮他的加注页 + 你的反加注页），要么认怂。每轮限一次。</p>'
+      '<p class="tip">反加注把战场翻成你的主场：对方要么应战（亮他的加注页 + 你的反加注页），要么认怂。每轮限一次。</p>' +
+      '<p class="kbd-hint">快捷键 1–5 选牌 · Enter 提交 · Esc 取消</p>'
     );
   }
 
@@ -558,6 +564,7 @@
       '<button class="btn big" data-act="counter-concede"><i class=ic-flag></i> 认怂：信誉 -1，声望让给对方</button>' +
       "</div>" +
       '<p class="tip">应战是双亮：你的加注页如果是谎言，就算应战赢了也照罚。</p>' +
+      '<p class="kbd-hint">快捷键 S 应战 · K 认怂</p>' +
       dossierHtml(counter)
     );
   }
@@ -1004,40 +1011,18 @@
     } else if (act === "heal") {
       healOn = !healOn; // checkbox 点击切换
     } else if (act === "submit-page") {
-      var speaker = R.currentSpeaker(game);
-      var revealUid = null;
-      if (revealOn && sel.cardIds.length) {
-        revealUid = (revealSelUid && sel.cardIds.indexOf(revealSelUid) >= 0) ? revealSelUid : sel.cardIds[0];
-      }
-      try {
-        R.submitPage(game, { cardIds: sel.cardIds, declared: sel.declared, claim: claimDraft, revealUid: revealUid, heal: healOn });
-        resetTurnUI();
-        Sfx.flip();
-        render();
-      } catch (e) {
-        var tip = $(".tip");
-        if (tip) { tip.textContent = "⚠️ " + e.message; tip.classList.add("warn"); }
-      }
+      doSubmitPage();
     } else if (act === "bet") {
       var bk = currentBetKey();
       betSel = t.getAttribute("data-v");
       if (bk !== lastBetKey) { lastBetKey = bk; if (betSel !== "none") Sfx.bet(); }
       render();
     } else if (act === "challenge") {
-      applyHumanBet();
-      Sfx.challenge();
-      R.reactChallenge(game);
-      resetTurnUI();
-      render();
+      doChallenge();
     } else if (act === "pass") {
-      applyHumanBet();
-      R.reactPass(game);
-      resetTurnUI();
-      render();
+      doPass();
     } else if (act === "raise-open") {
-      applyHumanBet();
-      raiseDraft = { active: true, cardIds: [], declared: null, claim: "" };
-      render();
+      doRaiseOpen();
     } else if (act === "raise-declared") {
       raiseDraft.declared = t.getAttribute("data-v");
       render();
@@ -1045,18 +1030,9 @@
       raiseDraft = { active: false, cardIds: [], declared: null, claim: "" };
       render();
     } else if (act === "raise-submit") {
-      try {
-        R.reactRaise(game, { cardIds: raiseDraft.cardIds, declared: raiseDraft.declared, claim: raiseDraft.claim });
-        raiseDraft = { active: false, cardIds: [], declared: null, claim: "" };
-        Sfx.raise();
-        render();
-      } catch (e) {
-        var tip2 = $(".tip");
-        if (tip2) { tip2.textContent = "⚠️ " + e.message; tip2.classList.add("warn"); }
-      }
+      doRaiseSubmit();
     } else if (act === "counter-open") {
-      counterDraft = { active: true, cardIds: [], declared: null, claim: "" };
-      render();
+      doCounterOpen();
     } else if (act === "counter-declared") {
       counterDraft.declared = t.getAttribute("data-v");
       render();
@@ -1064,29 +1040,15 @@
       counterDraft = { active: false, cardIds: [], declared: null, claim: "" };
       render();
     } else if (act === "counter-submit") {
-      try {
-        R.counterRaise(game, { cardIds: counterDraft.cardIds, declared: counterDraft.declared, claim: counterDraft.claim });
-        counterDraft = { active: false, cardIds: [], declared: null, claim: "" };
-        Sfx.raise();
-        render();
-      } catch (e) {
-        var tip3 = $(".tip");
-        if (tip3) { tip3.textContent = "⚠️ " + e.message; tip3.classList.add("warn"); }
-      }
+      doCounterSubmit();
     } else if (act === "counter-stand") {
-      Sfx.defend();
-      R.resolveCounterDefend(game, true);
-      render();
+      doCounterStand();
     } else if (act === "counter-concede") {
-      R.resolveCounterDefend(game, false);
-      render();
+      doCounterConcede();
     } else if (act === "defend-stand") {
-      Sfx.defend();
-      R.resolveDefend(game, true);
-      render();
+      doDefendStand();
     } else if (act === "defend-concede") {
-      R.resolveDefend(game, false);
-      render();
+      doDefendConcede();
     } else if (act === "next-round") {
       R.nextRound(game);
       resetTurnUI();
@@ -1103,6 +1065,151 @@
       if (revealFx.timer) { clearTimeout(revealFx.timer); revealFx.timer = null; }
       revealFx.key = null; revealFx.pending = false; revealFx.applied = false;
       render();
+    }
+  });
+
+  /* ---------- 任务3 · 键盘快捷键（热座提速）：与点击共用同一组动作函数 ---------- */
+
+  function showStageTip(msg) {
+    var tip = $(".tip");
+    if (tip) { tip.textContent = "⚠️ " + msg; tip.classList.add("warn"); }
+  }
+
+  function computeRevealUid() {
+    if (revealOn && sel.cardIds.length) {
+      return (revealSelUid && sel.cardIds.indexOf(revealSelUid) >= 0) ? revealSelUid : sel.cardIds[0];
+    }
+    return null;
+  }
+
+  function doSubmitPage() {
+    try {
+      R.submitPage(game, { cardIds: sel.cardIds, declared: sel.declared, claim: claimDraft, revealUid: computeRevealUid(), heal: healOn });
+      resetTurnUI();
+      Sfx.flip();
+      render();
+    } catch (e) { showStageTip(e.message); }
+  }
+
+  function doChallenge() { applyHumanBet(); Sfx.challenge(); R.reactChallenge(game); resetTurnUI(); render(); }
+  function doPass() { applyHumanBet(); R.reactPass(game); resetTurnUI(); render(); }
+  function doRaiseOpen() { applyHumanBet(); raiseDraft = { active: true, cardIds: [], declared: null, claim: "" }; render(); }
+  function doRaiseSubmit() {
+    try {
+      R.reactRaise(game, { cardIds: raiseDraft.cardIds, declared: raiseDraft.declared, claim: raiseDraft.claim });
+      raiseDraft = { active: false, cardIds: [], declared: null, claim: "" };
+      Sfx.raise();
+      render();
+    } catch (e) { showStageTip(e.message); }
+  }
+  function doCounterOpen() { counterDraft = { active: true, cardIds: [], declared: null, claim: "" }; render(); }
+  function doCounterSubmit() {
+    try {
+      R.counterRaise(game, { cardIds: counterDraft.cardIds, declared: counterDraft.declared, claim: counterDraft.claim });
+      counterDraft = { active: false, cardIds: [], declared: null, claim: "" };
+      Sfx.raise();
+      render();
+    } catch (e) { showStageTip(e.message); }
+  }
+  function doCounterStand() { Sfx.defend(); R.resolveCounterDefend(game, true); render(); }
+  function doCounterConcede() { R.resolveCounterDefend(game, false); render(); }
+  function doDefendStand() { Sfx.defend(); R.resolveDefend(game, true); render(); }
+  function doDefendConcede() { R.resolveDefend(game, false); render(); }
+
+  function toggleDraftCard(list, uid) {
+    var pos = list.indexOf(uid);
+    if (pos >= 0) { list.splice(pos, 1); return; }
+    if (list.length >= 3) return;
+    list.push(uid);
+  }
+
+  // 热座键盘：输入框聚焦时忽略；1–5 选牌、Enter 提交、C/R/P/B 反应、S/K 守牌、Esc 取消草稿
+  document.addEventListener("keydown", function (ev) {
+    if (!game) return;
+    var tag = ev.target && ev.target.tagName;
+    if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    var k = ev.key;
+
+    if (game.phase === "prop") {
+      if (k === "Enter") { ev.preventDefault(); R.beginPlay(game); Sfx.deal(); render(); }
+      return;
+    }
+    if (game.phase === "play") {
+      var speaker = R.currentSpeaker(game);
+      if (!speaker || speaker.isAI) return;
+      if (k >= "1" && k <= "5") {
+        ev.preventDefault();
+        var card = speaker.hand[parseInt(k, 10) - 1];
+        if (!card) return;
+        var pos = sel.cardIds.indexOf(card.uid);
+        if (pos >= 0) { sel.cardIds.splice(pos, 1); if (revealSelUid === card.uid) revealSelUid = null; }
+        else { if (sel.cardIds.length >= 3) return; sel.cardIds.push(card.uid); }
+        Sfx.click();
+        render();
+      } else if (k === "Enter") {
+        ev.preventDefault();
+        if (!sel.cardIds.length || !sel.declared) { showStageTip("先选 1–3 张牌并选择声称方向（1–5 选牌）"); return; }
+        doSubmitPage();
+      }
+      return;
+    }
+    if (game.phase === "react") {
+      var reactor = R.currentReactor(game);
+      if (!reactor || reactor.isAI) return;
+      if (raiseDraft.active) {
+        if (k >= "1" && k <= "5") {
+          ev.preventDefault();
+          var rc = reactor.hand[parseInt(k, 10) - 1];
+          if (!rc) return;
+          toggleDraftCard(raiseDraft.cardIds, rc.uid);
+          Sfx.click();
+          render();
+        } else if (k === "Enter") { ev.preventDefault(); doRaiseSubmit(); }
+        else if (k === "Escape") { ev.preventDefault(); raiseDraft = { active: false, cardIds: [], declared: null, claim: "" }; render(); }
+        return;
+      }
+      if (k === "c" || k === "C") { ev.preventDefault(); doChallenge(); }
+      else if (k === "r" || k === "R") { ev.preventDefault(); if (!game.raise) doRaiseOpen(); }
+      else if (k === "p" || k === "P") { ev.preventDefault(); doPass(); }
+      else if (k === "b" || k === "B") {
+        ev.preventDefault();
+        var order = ["none", "honest", "lie"];
+        var canBet = reactor.credits >= 2;
+        var nxt = order[(order.indexOf(betSel) + 1) % order.length];
+        while (nxt !== "none" && !canBet) nxt = order[(order.indexOf(nxt) + 1) % order.length];
+        betSel = nxt;
+        if (betSel !== "none") Sfx.bet();
+        render();
+      }
+      return;
+    }
+    if (game.phase === "defend") {
+      var defender = R.currentDefender(game);
+      if (!defender || defender.isAI) return;
+      if (counterDraft.active) {
+        if (k >= "1" && k <= "5") {
+          ev.preventDefault();
+          var dc = defender.hand[parseInt(k, 10) - 1];
+          if (!dc) return;
+          toggleDraftCard(counterDraft.cardIds, dc.uid);
+          Sfx.click();
+          render();
+        } else if (k === "Enter") { ev.preventDefault(); doCounterSubmit(); }
+        else if (k === "Escape") { ev.preventDefault(); counterDraft = { active: false, cardIds: [], declared: null, claim: "" }; render(); }
+        return;
+      }
+      if (k === "s" || k === "S") { ev.preventDefault(); doDefendStand(); }
+      else if (k === "k" || k === "K") { ev.preventDefault(); doDefendConcede(); }
+      else if (k === "r" || k === "R") { ev.preventDefault(); if (!game.counterRaise) doCounterOpen(); }
+      return;
+    }
+    if (game.phase === "counterdefend") {
+      var crR = R.currentRaiser(game);
+      if (!crR || crR.isAI) return;
+      if (k === "s" || k === "S") { ev.preventDefault(); doCounterStand(); }
+      else if (k === "k" || k === "K") { ev.preventDefault(); doCounterConcede(); }
+      return;
     }
   });
 
