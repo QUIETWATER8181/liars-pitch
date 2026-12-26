@@ -623,6 +623,11 @@ h1 { margin: var(--sp2) 0 4px; }
 .seat[data-fame="low"] .seat-fame i { color: var(--dim); }
 .seat[data-fame="mid"] .seat-fame i { color: var(--amber); }
 .seat[data-fame="high"] .seat-fame i { color: #ffd97e; filter: drop-shadow(0 0 5px rgba(255,217,126,.65)); }
+/* 任务2 · AI 疑心表：眼睛图标按档透明度/光晕（仿 data-credit 三档写法） */
+.seat-suspect { margin-top: 4px; line-height: 1; }
+.seat[data-suspect="low"] .seat-suspect i { opacity: .35; }
+.seat[data-suspect="mid"] .seat-suspect i { opacity: .7; }
+.seat[data-suspect="high"] .seat-suspect i { opacity: 1; color: var(--red); filter: drop-shadow(0 0 5px rgba(255,93,93,.6)); }
 
 /* 转场动效：阶段切换（残留=可见接缝） */
 #r-stage.phase-in { animation: phaseIn .38s var(--ease-out) both; }

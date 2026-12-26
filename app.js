@@ -310,6 +310,15 @@
       (pr.reveals ? " · 亮牌 " + pr.reveals + " 次(诚 " + pr.honestReveals + ")" : "") + "</div>";
   }
 
+  /* 任务2 · AI 疑心表：AI 座位对当前出牌者的疑心档（low/mid/high）。
+   * 非 AI / 已出局 / 终局 / 自己是出牌者 → null。 */
+  function suspectTier(p) {
+    if (!p.isAI || !p.alive || game.phase === "over" || !game.speakerId || game.speakerId === p.id) return null;
+    var q = R.suspicionToward(game, p.id, game.speakerId);
+    if (q == null) return null;
+    return { q: q, tier: q >= 0.6 ? "high" : q >= 0.35 ? "mid" : "low" };
+  }
+
   function seatHtml(p) {
     var isSpeaker = game.speakerId === p.id && game.phase !== "over";
     var cls = "seat" + (p.alive ? "" : " dead") + (isSpeaker ? " speaking" : "");
@@ -319,11 +328,16 @@
     // 颜色变体档位：信誉低/中/高、声望低/中/高（CSS 按档位给图标上色）
     var cTier = p.credits <= 1 ? "low" : p.credits === 2 ? "mid" : "high";
     var fTier = p.fame >= 6 ? "high" : p.fame >= 3 ? "mid" : "low";
-    return '<div class="' + cls + '" data-credit="' + cTier + '" data-fame="' + fTier + '">' +
+    // 任务2 · 疑心档：眼睛图标按档透明度/光晕（仿 data-credit 三档写法）
+    var sus = suspectTier(p);
+    var suspectAttr = sus ? ' data-suspect="' + sus.tier + '"' : "";
+    var suspectHtml = sus ? '<div class="seat-suspect" title="AI 对当前出牌者的疑心"><i class=ic-eye></i></div>' : "";
+    return '<div class="' + cls + '" data-credit="' + cTier + '" data-fame="' + fTier + '"' + suspectAttr + ">" +
       '<div class="seat-name">' + esc(p.name) + (p.alive ? "" : " <i class=ic-skull></i>") + " " + betTag + "</div>" + badge +
       '<div class="seat-credits" title="信誉">' + hearts(Math.max(0, p.credits)) + "</div>" +
       '<div class="seat-fame" title="声望"><i class=ic-star></i> ' + p.fame + "</div>" +
       '<div class="seat-hand" title="手牌"><i class=ic-card></i> ' + p.hand.length + "</div>" +
+      suspectHtml +
       "</div>";
   }
 
@@ -736,8 +750,10 @@
     else if (game.phase === "over") stage = renderOverStage();
 
     var seatsFp = game.players.map(function (p) {
+      // 任务2 · 疑心进座位指纹（防 stale：疑心随档案/出牌页变化）
+      var sus = suspectTier(p);
       return p.credits + "," + p.fame + "," + (p.alive ? 1 : 0) + "," + p.hand.length + "," +
-        (game.bets[p.id] || "") + "," + (game.speakerId === p.id && game.phase !== "over" ? 1 : 0);
+        (game.bets[p.id] || "") + "," + (game.speakerId === p.id && game.phase !== "over" ? 1 : 0) + "," + (sus ? sus.q.toFixed(3) : "");
     }).join("|");
 
     patchRegion("#r-head", headHtml(), "h" + game.round + ":" + game.phase);

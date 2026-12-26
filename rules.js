@@ -892,6 +892,19 @@
     return clamp(q, 0.05, 0.95);
   }
 
+  /* 任务2 · AI 疑心表：把已算好但没露出的疑心暴露给 UI。
+   * 内部用 featuresOf/betConsensus 组装当前出牌页特征，经 suspicionScore + strategyAdjust 返回 0–1 分值。
+   * observer/target 任一无效返回 null。 */
+  function suspicionToward(state, observerId, targetId) {
+    var observer = playerById(state, observerId);
+    var target = playerById(state, targetId);
+    if (!observer || !target) return null;
+    var feats = state.submit
+      ? featuresOf(state.submit, betConsensus(state))
+      : { hedge: false, evasiveReveal: false, honestReveal: false, evidenceCount: 0, betLie: 0, betHonest: 0 };
+    return strategyAdjust(state, observer, target, suspicionScore(state, observer, target, feats));
+  }
+
   function aiClaim(declared, rng) {
     if (rng() < 0.3) return pick(CLAIM_BANK.hedge, rng);
     return pick(CLAIM_BANK[declared], rng);
@@ -1027,6 +1040,7 @@
     canHeal: canHeal,
     bluffRate: bluffRate,
     suspicionScore: suspicionScore,
+    suspicionToward: suspicionToward,
     strategyAdjust: strategyAdjust,
     objectiveById: objectiveById,
     OBJECTIVE_POOL: OBJECTIVE_POOL,

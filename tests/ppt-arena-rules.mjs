@@ -612,4 +612,30 @@ ok("反加注应战（反加注页说谎）：反加注者 -1、原页说谎再 
   assert.equal(b.fame, 2, "抓反加注谎 +2");
 });
 
+console.log("== 任务2 · 疑心表 ==");
+
+ok("suspicionToward：说谎次数多疑心高；诚实记录低疑心", () => {
+  const game = newGame([{ name: "A", isAI: true, personality: "auditor" }, { name: "B" }, { name: "C" }], { seed: 101 });
+  game.profiles.p2.pages = 4; game.profiles.p2.lies = 3; // 惯骗
+  game.profiles.p3.pages = 4; game.profiles.p3.lies = 0; // 清白
+  const sLiar = Rules.suspicionToward(game, "p1", "p2");
+  const sClean = Rules.suspicionToward(game, "p1", "p3");
+  assert.ok(sLiar != null && sClean != null);
+  assert.ok(sLiar > sClean, "说谎次数多 → 疑心高");
+  assert.ok(sClean <= 0.5, "诚实记录应压低疑心");
+});
+
+ok("suspicionToward：当前出牌页破绽（心虚措辞）抬升疑心；无效玩家返回 null", () => {
+  const game = newGame([{ name: "A", isAI: true, personality: "auditor" }, { name: "B" }], { seed: 102 });
+  game.speakerId = "p2";
+  game.players[1].hand = [mkCard("data", "con")];
+  Rules.beginPlay(game);
+  Rules.submitPage(game, { cardIds: [game.players[1].hand[0].uid], declared: "pro", claim: "我觉得大概是这样吧" });
+  const sHedge = Rules.suspicionToward(game, "p1", "p2");
+  game.submit = null; // 对照：无出牌页
+  const sNone = Rules.suspicionToward(game, "p1", "p2");
+  assert.ok(sHedge > sNone, "心虚措辞 → 疑心上升");
+  assert.equal(Rules.suspicionToward(game, "p1", "nobody"), null);
+});
+
 console.log(`\n全部通过：${passed} 项测试`);
