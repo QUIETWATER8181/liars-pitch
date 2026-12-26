@@ -82,6 +82,11 @@
   var lastBetKey = null;          // 防止同一反应者重复触发押注音效
   var demoTimer = null;           // 大厅新手小动画的相位定时器
   var revealFx = { key: null, timer: null, pending: false, applied: false }; // 任务1 · 亮牌高潮序列：悬停→盖章
+  /* 任务5 · 联机房间：服务器权威 + SSE 推送；本地热座路径零改动 */
+  var online = {
+    active: false, waiting: false, available: null, // available: null 未探测 / true / false
+    code: null, token: null, playerId: null, es: null, name: "", roomState: null
+  };
 
   var POLARITY = {
     pro: { label: "支持", cls: "pol-pro" },
@@ -121,6 +126,135 @@
     lastBetKey = null;
     if (revealFx.timer) { clearTimeout(revealFx.timer); revealFx.timer = null; }
     revealFx.key = null; revealFx.pending = false; revealFx.applied = false;
+  }
+
+  /* ---------- 任务5 · 联机：房间 token（localStorage 重连）/ 探测 / 动作 POST ---------- */
+
+  function loadRoomToken() {
+    try { return JSON.parse(localStorage.getItem("liars-room") || "null"); } catch (e) { return null; }
+  }
+  function saveRoomToken(o) { try { localStorage.setItem("liars-room", JSON.stringify(o)); } catch (e) {} }
+  function clearRoomToken() { try { localStorage.removeItem("liars-room"); } catch (e) {} }
+
+  function postJson(url, body) {
+    return fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {})
+    }).then(function (r) { return r.json(); });
+  }
+
+  function sendAct(act, payload) {
+    return postJson("api/room/act", { code: online.code, token: online.token, act: act, payload: payload || {} })
+      .then(function (r) {
+        if (r && r.error) showStageTip(r.error);
+        return r;
+      })
+      .catch(function (e) { showStageTip("联机动作失败：" + e.message); });
+  }
+
+  function probeOnline(cb) {
+    if (online.available !== null) { cb(); return; }
+    var done = false;
+    var to = setTimeout(function () { if (!done) { done = true; online.available = false; cb(); } }, 2500);
+    fetch("api/ping", { cache: "no-store" })
+      .then(function (r) { done = true; clearTimeout(to); online.available = !!r.ok; cb(); })
+      .catch(function () { done = true; clearTimeout(to); online.available = false; cb(); });
+  }
+
+  function openStream() {
+    if (online.es) { try { online.es.close(); } catch (e) {} }
+    var es = new EventSource("api/room/stream?code=" + encodeURIComponent(online.code) + "&token=" + encodeURIComponent(online.token));
+    online.es = es;
+    es.addEventListener("join", function (e) {
+      var d = JSON.parse(e.data);
+      online.playerId = d.playerId;
+      online.waiting = d.status === "waiting";
+    });
+    es.addEventListener("snap", function (e) {
+      game = JSON.parse(e.data);
+      online.waiting = false;
+      render();
+    });
+    es.addEventListener("room", function (e) {
+      var st = JSON.parse(e.data);
+      online.roomState = st;
+      if (st.status === "waiting") { online.waiting = true; game = null; }
+      render();
+    });
+    es.addEventListener("error", function () { /* EventSource 自动重连 */ });
+    window.__onlineEs = es; // e2e 掉线路径用
+  }
+
+  function enterRoom(r) {
+    online.active = true;
+    online.waiting = !r.playerId || r.status === "waiting";
+    online.code = r.code;
+    online.token = r.token;
+    if (r.playerId) online.playerId = r.playerId;
+    saveRoomToken({ code: r.code, token: r.token, name: online.name });
+    openStream();
+    render();
+  }
+
+  function leaveOnline() {
+    if (online.es) { try { online.es.close(); } catch (e) {} }
+    online.es = null;
+    online.active = false;
+    online.waiting = false;
+    online.code = null; online.token = null; online.playerId = null; online.roomState = null;
+    clearRoomToken();
+    game = null;
+    curtainKey = null;
+    if (aiTimer) { clearTimeout(aiTimer); aiTimer = null; }
+    render();
+  }
+
+  // 线上模式：当前行动者非本人 → 等待舞台（幕布取消，各玩各的屏）
+  function onlineActorIsMe() {
+    if (!game) return true;
+    var ph = game.phase;
+    if (ph === "prop" || ph === "reveal" || ph === "over") return true;
+    var id = null;
+    if (ph === "play" || ph === "defend") id = game.speakerId;
+    else if (ph === "react") id = game.reactQueue ? game.reactQueue[game.reactIdx] : null;
+    else if (ph === "counterdefend") id = game.raise ? game.raise.raiserId : null;
+    return id === online.playerId;
+  }
+
+  function onlineBlockHtml() {
+    if (!online.available) return "";
+    var saved = loadRoomToken();
+    return '<div class="lobby-card online-card">' +
+      "<h2>🌐 联机（局域网 / 服务器房间）</h2>" +
+      '<div class="online-row">' +
+      '<input class="mini name" id="online-name" maxlength="12" placeholder="你的名字" value="' + esc(online.name || "") + '">' +
+      '<button class="chip" data-act="online-create">创建房间</button>' +
+      '<input class="mini code" id="online-code" maxlength="4" placeholder="房间码" style="text-transform:uppercase">' +
+      '<button class="chip" data-act="online-join">加入房间</button>' +
+      (saved ? '<button class="chip" data-act="online-rejoin">重连上一个房间</button>' : "") +
+      "</div>" +
+      '<p class="dim online-status">房间码分享给朋友，各自设备打开同一地址即同桌；服务器当裁判，隐藏信息不下发，空位开局 AI 补。</p>' +
+      "</div>";
+  }
+
+  function renderWaiting() {
+    var app = $("#app");
+    var st = online.roomState || { seats: [] };
+    var rows = (st.seats || []).map(function (s, i) {
+      return "<li>" + esc(s.name || "空位 " + (i + 1)) + (s.human ? (s.connected ? "" : "（掉线）") : "（AI 待补）") +
+        (s.playerId === online.playerId ? " · 你" : "") + "</li>";
+    }).join("");
+    app.innerHTML =
+      '<div class="lobby">' +
+      '<div class="lobby-card online-card">' +
+      "<h2>🌐 房间 " + esc(online.code) + "</h2>" +
+      '<p class="tagline">把房间码发给朋友，各自设备打开同一地址。空位开局由 AI 补；开始后各玩各的屏。</p>' +
+      '<ul class="online-seats">' + rows + "</ul>" +
+      '<div class="stage-actions">' +
+      '<button class="btn primary" data-act="online-start">开始对局</button>' +
+      '<button class="btn ghost" data-act="online-leave">离开房间</button>' +
+      "</div></div></div>";
   }
 
   /* ---------- 大厅 ---------- */
@@ -200,6 +334,7 @@
   }
 
   function renderLobby() {
+    if (online.available === null) { probeOnline(function () { renderLobby(); }); return; }
     var app = $("#app");
     app.innerHTML =
       '<div class="lobby">' +
@@ -242,6 +377,7 @@
       (lobbyMsg ? '<p class="lobby-err">' + esc(lobbyMsg) + "</p>" : "") +
       '<button class="btn primary big" data-act="start">开始对局</button>' +
       "</div>" +
+      onlineBlockHtml() +
       '<p class="foot">PPT 竞技场 v3 · 纯本地运行 · 命题与证据卡可扩展（web/ppt-arena/cards.js）</p>' +
       "</div>";
     startDemo();
@@ -377,8 +513,8 @@
           '<span class="dim">' + (g ? (g === "honest" ? "押了诚实" : "押了说谎") : "本轮未押") + "</span></div>";
       }
       return '<div class="ghost-row"><span class="ghost-name"><i class=ic-skull></i> ' + esc(p.name) + "：</span>" +
-        '<button class="chip' + (g === "honest" ? " on" : "") + '" data-act="ghost-bet" data-i="' + esc(p.id) + '" data-v="honest"' + (g ? " disabled" : "") + ">押诚实</button>" +
-        '<button class="chip' + (g === "lie" ? " on" : "") + '" data-act="ghost-bet" data-i="' + esc(p.id) + '" data-v="lie"' + (g ? " disabled" : "") + ">押说谎</button>" +
+        '<button class="chip' + (g === "honest" ? " on" : "") + '" data-act="ghost-bet" data-i="' + esc(p.id) + '" data-v="honest"' + (g || (online.active && p.id !== online.playerId) ? " disabled" : "") + ">押诚实</button>" +
+        '<button class="chip' + (g === "lie" ? " on" : "") + '" data-act="ghost-bet" data-i="' + esc(p.id) + '" data-v="lie"' + (g || (online.active && p.id !== online.playerId) ? " disabled" : "") + ">押说谎</button>" +
         (g ? '<span class="dim">已押</span>' : "") + "</div>";
     }).join("");
     return '<div class="ghost-panel"><div class="ghost-title">' +
@@ -769,13 +905,18 @@
 
   function headHtml() {
     return '<div class="table-head"><span class="table-title"><img class="logo-sprite" src="assets/mask.png" alt=""> 骗子路演 <small class="dim">v3</small></span>' +
-      '<span class="dim">第 ' + game.round + " / " + game.maxRounds + " 轮 · 热座版</span>" +
+      '<span class="dim">第 ' + game.round + " / " + game.maxRounds + " 轮 · " + (online.active ? "联机版" : "热座版") + "</span>" +
       '<span class="spacer"></span><button class="btn ghost small" data-act="back-lobby">退出</button></div>';
   }
 
   function render() {
     var app = $("#app");
-    if (!game) { lastFp = {}; renderLobby(); return; }
+    if (!game) {
+      lastFp = {};
+      if (online.active && online.waiting) { renderWaiting(); return; }
+      renderLobby();
+      return;
+    }
     // 冬至长卷「光与色节拍」：按轮循环强调色（CSS 用 body[data-accent] 取色）
     document.body.dataset.accent = String((game.round - 1) % 4);
     // 一次性搭好分区容器（之后只 patch 变化的分区）
@@ -793,6 +934,11 @@
     else if (game.phase === "counterdefend") stage = renderCounterDefendStage();
     else if (game.phase === "reveal") stage = renderRevealStage();
     else if (game.phase === "over") stage = renderOverStage();
+    // 任务5 · 线上模式：行动者非本人 → 等待舞台（服务器推送即重渲染）
+    if (online.active && !onlineActorIsMe() &&
+        (game.phase === "play" || game.phase === "react" || game.phase === "defend" || game.phase === "counterdefend")) {
+      stage = stageWrap('<div class="thinking">⏳ 等待其他玩家行动……</div>');
+    }
 
     var seatsFp = game.players.map(function (p) {
       // 任务2 · 疑心进座位指纹（防 stale：疑心随档案/出牌页变化）
@@ -846,6 +992,7 @@
   /* ---------- 隐私幕布（热座防偷看） ---------- */
 
   function maybeCurtain() {
+    if (online.active) { hideCurtain(); curtainKey = null; return; } // 线上各玩各的屏，幕布取消
     var key = null, person = null;
     if (game.phase === "play") {
       var speaker = R.currentSpeaker(game);
@@ -890,6 +1037,7 @@
 
   function scheduleAI() {
     if (aiTimer) { clearTimeout(aiTimer); aiTimer = null; }
+    if (online.active) return; // 线上：AI 由服务器驱动
     if (!game) return;
     var expectedPhase = null, delay = 0, act = null;
     if (game.phase === "prop" && allAI()) {
@@ -1047,11 +1195,36 @@
       renderLobby();
     } else if (act === "start") {
       startGame();
+    } else if (act === "online-create") {
+      var onameEl = $("#online-name");
+      online.name = (onameEl && onameEl.value.trim()) || "玩家";
+      postJson("api/room/create", { name: online.name, seatCount: 4 }).then(function (r) {
+        if (r.error) { lobbyMsg = r.error; renderLobby(); return; }
+        enterRoom(r);
+      }).catch(function (e) { lobbyMsg = "联机服务不可用：" + e.message; renderLobby(); });
+    } else if (act === "online-join") {
+      var codeEl = $("#online-code");
+      var code = ((codeEl && codeEl.value) || "").trim().toUpperCase();
+      var jnameEl = $("#online-name");
+      online.name = (jnameEl && jnameEl.value.trim()) || "玩家";
+      if (!code) { lobbyMsg = "请填写房间码"; renderLobby(); return; }
+      postJson("api/room/join", { code: code, name: online.name }).then(function (r) {
+        if (r.error) { lobbyMsg = r.error; renderLobby(); return; }
+        enterRoom(r);
+      }).catch(function (e) { lobbyMsg = "联机服务不可用：" + e.message; renderLobby(); });
+    } else if (act === "online-rejoin") {
+      var saved = loadRoomToken();
+      if (!saved) { lobbyMsg = "没有可重连的房间"; renderLobby(); return; }
+      online.name = saved.name || "玩家";
+      enterRoom({ code: saved.code, token: saved.token, playerId: null });
+    } else if (act === "online-start") {
+      sendAct("start", { maxRounds: cfg.maxRounds, credits: cfg.credits, anteRaise: cfg.anteRaise });
+    } else if (act === "online-leave") {
+      sendAct("leave").then(function () { leaveOnline(); });
     } else if (act === "curtain-ok") {
       hideCurtain();
     } else if (act === "begin-play") {
-      R.beginPlay(game);
-      render();
+      actBeginPlay();
     } else if (act === "declared") {
       sel.declared = t.getAttribute("data-v");
       render();
@@ -1105,12 +1278,14 @@
     } else if (act === "defend-concede") {
       doDefendConcede();
     } else if (act === "ghost-bet") {
+      if (online.active) { sendAct("ghost-bet", { playerId: t.getAttribute("data-i"), side: t.getAttribute("data-v") }); return; }
       try {
         R.placeGhostBet(game, t.getAttribute("data-i"), t.getAttribute("data-v"));
         Sfx.bet();
         render();
       } catch (e) { showStageTip(e.message); }
     } else if (act === "next-round") {
+      if (online.active) { sendAct("next-round"); resetTurnUI(); return; }
       R.nextRound(game);
       resetTurnUI();
       if (game.phase === "prop") Sfx.deal();
@@ -1119,8 +1294,10 @@
     } else if (act === "download-card") {
       downloadResultCard();
     } else if (act === "rematch") {
+      if (online.active) { sendAct("rematch"); return; }
       startGame();
     } else if (act === "back-lobby") {
+      if (online.active) { sendAct("leave").then(function () { leaveOnline(); }); return; }
       game = null; curtainKey = null;
       if (aiTimer) { clearTimeout(aiTimer); aiTimer = null; }
       if (revealFx.timer) { clearTimeout(revealFx.timer); revealFx.timer = null; }
@@ -1144,6 +1321,11 @@
   }
 
   function doSubmitPage() {
+    if (online.active) {
+      sendAct("submit-page", { cardIds: sel.cardIds, declared: sel.declared, claim: claimDraft, revealUid: computeRevealUid(), heal: healOn });
+      resetTurnUI();
+      return;
+    }
     try {
       R.submitPage(game, { cardIds: sel.cardIds, declared: sel.declared, claim: claimDraft, revealUid: computeRevealUid(), heal: healOn });
       resetTurnUI();
@@ -1152,10 +1334,21 @@
     } catch (e) { showStageTip(e.message); }
   }
 
-  function doChallenge() { applyHumanBet(); Sfx.challenge(); R.reactChallenge(game); resetTurnUI(); render(); }
-  function doPass() { applyHumanBet(); R.reactPass(game); resetTurnUI(); render(); }
+  function doChallenge() {
+    if (online.active) { sendAct("challenge"); resetTurnUI(); return; }
+    applyHumanBet(); Sfx.challenge(); R.reactChallenge(game); resetTurnUI(); render();
+  }
+  function doPass() {
+    if (online.active) { sendAct("pass"); resetTurnUI(); return; }
+    applyHumanBet(); R.reactPass(game); resetTurnUI(); render();
+  }
   function doRaiseOpen() { applyHumanBet(); raiseDraft = { active: true, cardIds: [], declared: null, claim: "" }; render(); }
   function doRaiseSubmit() {
+    if (online.active) {
+      sendAct("raise", { cardIds: raiseDraft.cardIds, declared: raiseDraft.declared, claim: raiseDraft.claim });
+      raiseDraft = { active: false, cardIds: [], declared: null, claim: "" };
+      return;
+    }
     try {
       R.reactRaise(game, { cardIds: raiseDraft.cardIds, declared: raiseDraft.declared, claim: raiseDraft.claim });
       raiseDraft = { active: false, cardIds: [], declared: null, claim: "" };
@@ -1165,6 +1358,11 @@
   }
   function doCounterOpen() { counterDraft = { active: true, cardIds: [], declared: null, claim: "" }; render(); }
   function doCounterSubmit() {
+    if (online.active) {
+      sendAct("counter", { cardIds: counterDraft.cardIds, declared: counterDraft.declared, claim: counterDraft.claim });
+      counterDraft = { active: false, cardIds: [], declared: null, claim: "" };
+      return;
+    }
     try {
       R.counterRaise(game, { cardIds: counterDraft.cardIds, declared: counterDraft.declared, claim: counterDraft.claim });
       counterDraft = { active: false, cardIds: [], declared: null, claim: "" };
@@ -1172,10 +1370,26 @@
       render();
     } catch (e) { showStageTip(e.message); }
   }
-  function doCounterStand() { Sfx.defend(); R.resolveCounterDefend(game, true); render(); }
-  function doCounterConcede() { R.resolveCounterDefend(game, false); render(); }
-  function doDefendStand() { Sfx.defend(); R.resolveDefend(game, true); render(); }
-  function doDefendConcede() { R.resolveDefend(game, false); render(); }
+  function doCounterStand() {
+    if (online.active) { sendAct("counter-defend", { stand: true }); return; }
+    Sfx.defend(); R.resolveCounterDefend(game, true); render();
+  }
+  function doCounterConcede() {
+    if (online.active) { sendAct("counter-defend", { stand: false }); return; }
+    R.resolveCounterDefend(game, false); render();
+  }
+  function doDefendStand() {
+    if (online.active) { sendAct("defend", { stand: true }); return; }
+    Sfx.defend(); R.resolveDefend(game, true); render();
+  }
+  function doDefendConcede() {
+    if (online.active) { sendAct("defend", { stand: false }); return; }
+    R.resolveDefend(game, false); render();
+  }
+  function actBeginPlay() {
+    if (online.active) { sendAct("begin-play"); return; }
+    R.beginPlay(game); Sfx.deal(); render();
+  }
 
   function toggleDraftCard(list, uid) {
     var pos = list.indexOf(uid);
@@ -1193,7 +1407,7 @@
     var k = ev.key;
 
     if (game.phase === "prop") {
-      if (k === "Enter") { ev.preventDefault(); R.beginPlay(game); Sfx.deal(); render(); }
+      if (k === "Enter") { ev.preventDefault(); actBeginPlay(); }
       return;
     }
     if (game.phase === "play") {
@@ -1276,6 +1490,7 @@
 
   function applyHumanBet() {
     if (!game || game.phase !== "react" || betSel === "none") return;
+    if (online.active) { sendAct("bet", { side: betSel }); return; }
     var reactor = R.currentReactor(game);
     try {
       R.placeBet(game, reactor.id, betSel);
@@ -1285,6 +1500,7 @@
 
   document.addEventListener("input", function (ev) {
     if (ev.target.id === "claim-input") { claimDraft = ev.target.value; return; }
+    if (ev.target.id === "online-name") { online.name = ev.target.value; return; }
     if (ev.target.id === "raise-claim-input") { raiseDraft.claim = ev.target.value; return; }
     if (ev.target.id === "counter-claim-input") { counterDraft.claim = ev.target.value; return; }
     var t = ev.target.closest("[data-act]");
