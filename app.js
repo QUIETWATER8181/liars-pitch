@@ -80,6 +80,7 @@
   var lobbyMsg = "";
   var lastBetKey = null;          // 防止同一反应者重复触发押注音效
   var demoTimer = null;           // 大厅新手小动画的相位定时器
+  var revealFx = { key: null, timer: null, pending: false, applied: false }; // 任务1 · 亮牌高潮序列：悬停→盖章
 
   var POLARITY = {
     pro: { label: "支持", cls: "pol-pro" },
@@ -117,6 +118,8 @@
     raiseDraft = { active: false, cardIds: [], declared: null, claim: "" };
     counterDraft = { active: false, cardIds: [], declared: null, claim: "" };
     lastBetKey = null;
+    if (revealFx.timer) { clearTimeout(revealFx.timer); revealFx.timer = null; }
+    revealFx.key = null; revealFx.pending = false; revealFx.applied = false;
   }
 
   /* ---------- 大厅 ---------- */
@@ -341,7 +344,7 @@
       lines.map(function (l) { return "<div>" + esc(l) + "</div>"; }).join("") + "</div>";
   }
 
-  function stageWrap(inner) { return '<div class="stage">' + inner + "</div>"; }
+  function stageWrap(inner, cls) { return '<div class="stage' + (cls ? " " + cls : "") + '">' + inner + "</div>"; }
 
   function cardHtml(card, opts) {
     opts = opts || {};
@@ -564,6 +567,14 @@
       }).join("") + "</div>";
   }
 
+  /* 任务1 · 章面文本：按裁决模式准备（谎言被抓！/ 无人质疑 / 应战亮牌 / 认怂） */
+  function stampTextFor(rv) {
+    if (rv.mode === "no-challenge") return "无人质疑";
+    if (rv.mode === "challenge") return rv.judgment.honest ? "质疑失败" : "谎言被抓！";
+    if (rv.mode === "raise-stand" || rv.mode === "counter-stand") return "应战亮牌";
+    return "认怂";
+  }
+
   function renderRevealStage() {
     var rv = game.reveal;
     var sub = game.submit;
@@ -644,8 +655,19 @@
       return '<div class="elim"><i class=ic-skull></i> ' + esc(R.playerById(game, id).name) + " 信誉归零，出局</div>";
     }).join("");
     var last = aliveCount() <= 1 || game.round >= game.maxRounds;
+    // 任务1 · 亮牌高潮序列：逐张翻牌（既有 nth-child stagger）→ 悬停半秒 → 盖章 → 音效。
+    // 进入本阶段（key 变化）时登记 pending；插入 DOM 后由 render() 触发计时与音效。
+    var fxKey = "rv" + game.round + ":" + rv.mode;
+    if (revealFx.key !== fxKey) {
+      if (revealFx.timer) { clearTimeout(revealFx.timer); revealFx.timer = null; }
+      revealFx.key = fxKey;
+      revealFx.pending = true;
+      revealFx.applied = false;
+    }
     return stageWrap(head + body + elim +
-      '<div class="stage-actions"><button class="btn primary" data-act="next-round">' + (last ? "查看最终结算" : "下一轮") + "</button></div>");
+      '<div class="verdict-stamp">' + esc(stampTextFor(rv)) + "</div>" +
+      '<div class="stage-actions"><button class="btn primary" data-act="next-round">' + (last ? "查看最终结算" : "下一轮") + "</button></div>",
+      "staged");
   }
 
   function aliveCount() { return game.players.filter(function (p) { return p.alive; }).length; }
@@ -728,6 +750,30 @@
       stEl.classList.remove("phase-in");
       void stEl.offsetWidth;
       stEl.classList.add("phase-in");
+    }
+    // 任务1 · 亮牌序列插入后处理：音效 + 盖章计时；reduced-motion 直接终态（setTimeout 分步逻辑必须 matchMedia 分支）
+    if (game && game.phase === "reveal" && game.reveal && revealFx.key === "rv" + game.round + ":" + game.reveal.mode) {
+      var stagedEl = stEl.querySelector(".stage.staged");
+      if (revealFx.pending) {
+        revealFx.pending = false;
+        var rvMode = game.reveal.mode;
+        if (rvMode === "raise-stand" || rvMode === "counter-stand") Sfx.defend();
+        else Sfx.flip();
+        var reduceMotion = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+        if (reduceMotion) {
+          revealFx.applied = true;
+          if (stagedEl) stagedEl.classList.add("reveal-go");
+        } else {
+          revealFx.timer = setTimeout(function () {
+            revealFx.timer = null;
+            if (!game || game.phase !== "reveal") return;
+            var el = document.querySelector("#r-stage .stage.staged");
+            if (el) { el.classList.add("reveal-go"); revealFx.applied = true; }
+          }, 700);
+        }
+      } else if (revealFx.applied && stagedEl && !stagedEl.classList.contains("reveal-go")) {
+        stagedEl.classList.add("reveal-go"); // 同阶段重渲染时恢复终态
+      }
     }
     patchRegion("#r-mem", memoryHtml(), "m" + game.roundHistory.length);
     patchRegion("#r-log", logHtml(), "l" + game.log.length);
@@ -1038,6 +1084,8 @@
     } else if (act === "back-lobby") {
       game = null; curtainKey = null;
       if (aiTimer) { clearTimeout(aiTimer); aiTimer = null; }
+      if (revealFx.timer) { clearTimeout(revealFx.timer); revealFx.timer = null; }
+      revealFx.key = null; revealFx.pending = false; revealFx.applied = false;
       render();
     }
   });
