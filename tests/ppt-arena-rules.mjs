@@ -676,4 +676,41 @@ ok("前金开启且信誉不足：不能加注，抛信誉不足", () => {
   assert.equal(b.credits, 1, "抛错不扣信誉");
 });
 
+console.log("== 任务6 · 幽灵押注 ==");
+
+ok("幽灵押注：出局玩家可押；亮牌结算押中 +1 声望", () => {
+  const game = newGame([{ name: "A" }, { name: "B" }, { name: "C" }], { seed: 121 });
+  const b = game.players[1];
+  Rules.beginPlay(game); // phase play
+  assert.throws(() => Rules.placeGhostBet(game, "p1", "lie"), /未出局/);
+  b.alive = false;
+  game.speakerId = "p1";
+  game.players[0].hand = [mkCard("data", "con")]; // 说谎页
+  Rules.submitPage(game, { cardIds: [game.players[0].hand[0].uid], declared: "pro", claim: "" });
+  Rules.placeGhostBet(game, "p2", "lie");
+  assert.throws(() => Rules.placeGhostBet(game, "p2", "honest"), /本轮已押注/);
+  Rules.reactPass(game);
+  assert.equal(game.phase, "reveal");
+  assert.ok(game.reveal.ghostLines.some(l => l.playerId === "p2" && l.delta === 1));
+  assert.equal(b.fame, 1, "押中 +1 声望");
+});
+
+ok("幽灵押注：押错不加声望；每轮重置；prop 阶段不能押", () => {
+  const game = newGame([{ name: "A" }, { name: "B" }, { name: "C" }], { seed: 122 });
+  const b = game.players[1];
+  b.alive = false;
+  game.speakerId = "p1";
+  game.players[0].hand = [mkCard("data", "pro")]; // 诚实页
+  Rules.beginPlay(game);
+  Rules.submitPage(game, { cardIds: [game.players[0].hand[0].uid], declared: "pro", claim: "" });
+  Rules.placeGhostBet(game, "p2", "lie"); // 押错
+  Rules.reactPass(game);
+  assert.equal(b.fame, 0, "押错不加声望");
+  assert.equal(game.reveal.ghostLines[0].delta, 0);
+  Rules.nextRound(game);
+  assert.equal(game.phase, "prop");
+  assert.deepEqual(game.ghostBets, {}, "新一轮重置");
+  assert.throws(() => Rules.placeGhostBet(game, "p2", "lie"), /当前不在对局进行中/);
+});
+
 console.log(`\n全部通过：${passed} 项测试`);

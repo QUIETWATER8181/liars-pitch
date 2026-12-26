@@ -162,7 +162,7 @@
         alive: true,
         hand: [],
         objective: null,
-        stats: { played: 0, honest: 0, liesCaught: 0, liesEscaped: 0, challengesMade: 0, challengesWon: 0, wildUsed: 0, safeRounds: 0, betsPlaced: 0, betsWon: 0, betsLost: 0 }
+        stats: { played: 0, honest: 0, liesCaught: 0, liesEscaped: 0, challengesMade: 0, challengesWon: 0, wildUsed: 0, safeRounds: 0, betsPlaced: 0, betsWon: 0, betsLost: 0, ghostPlaced: 0, ghostWins: 0 }
       };
     });
     var state = {
@@ -181,6 +181,7 @@
       raise: null,
       counterRaise: null,
       bets: {},
+      ghostBets: {}, // 任务6 · 幽灵押注槽（出局玩家每轮一票）
       profiles: {},
       grudges: {},
       favors: {},
@@ -270,6 +271,7 @@
     state.raise = null;
     state.counterRaise = null;
     state.bets = {};
+    state.ghostBets = {};
     state.healedThisRound = false;
     state.challengedBy = null;
     state.reveal = null;
@@ -363,6 +365,40 @@
       else honest++;
     });
     return { lie: lie, honest: honest };
+  }
+
+  /* ---------- 任务6 · 幽灵押注：出局玩家每轮押当前页诚实/说谎，亮牌结算押中 +1 声望 ---------- */
+
+  function placeGhostBet(state, playerId, side) {
+    if (state.phase !== "play" && state.phase !== "react") throw new Error("placeGhostBet: 当前不在对局进行中");
+    var p = playerById(state, playerId);
+    if (!p) throw new Error("placeGhostBet: 玩家无效");
+    if (p.alive) throw new Error("placeGhostBet: 未出局玩家不能幽灵押注");
+    if (side !== "honest" && side !== "lie") throw new Error("placeGhostBet: 方向必须是 honest/lie");
+    if (state.ghostBets[playerId]) throw new Error("placeGhostBet: 本轮已押注");
+    state.ghostBets[playerId] = side;
+    p.stats.ghostPlaced += 1;
+    log(state, "👻 " + p.name + " 幽灵押注：这页" + (side === "honest" ? "诚实" : "说谎"));
+  }
+
+  // 亮牌结算：押中 +1 声望，押错不罚；返回结算行供 UI
+  function settleGhostBets(state, judgment) {
+    var lines = [];
+    Object.keys(state.ghostBets || {}).forEach(function (id) {
+      var p = playerById(state, id);
+      if (!p) return;
+      var side = state.ghostBets[id];
+      var correct = (side === "honest") === !!judgment.honest;
+      if (correct) {
+        p.fame += 1;
+        p.stats.ghostWins += 1;
+        lines.push({ playerId: id, delta: 1, note: "幽灵押中" });
+        log(state, "👻 " + p.name + " 幽灵押中，声望 +1");
+      } else {
+        lines.push({ playerId: id, delta: 0, note: "幽灵押错" });
+      }
+    });
+    return lines;
   }
 
   // 亮牌路径结算押注：押对 +1（出自牌者），押错 -1（入出牌者）。加注路径则退款。
@@ -459,12 +495,14 @@
     if (!j.honest) speaker.stats.liesEscaped += 1;
     updateSpeakerProfile(state, state.submit);
     var betLines = settleBets(state, j, "settle");
+    var ghostLines = settleGhostBets(state, j);
     var reveal = {
       mode: "no-challenge",
       challenged: false,
       judgment: j,
       outcomeNote: note,
       betLines: betLines,
+      ghostLines: ghostLines,
       deltas: [{ playerId: speaker.id, fame: gain, note: note }],
       eliminated: []
     };
@@ -512,12 +550,14 @@
     }
     updateSpeakerProfile(state, state.submit);
     var betLines = settleBets(state, j, "settle");
+    var ghostLines2 = settleGhostBets(state, j);
     var reveal = {
       mode: "challenge",
       challenged: true,
       challengerId: reactor.id,
       judgment: j,
       betLines: betLines,
+      ghostLines: ghostLines2,
       deltas: deltas,
       eliminated: []
     };
@@ -590,6 +630,7 @@
       reveal.deltas.push({ playerId: defender.id, credits: -1, note: "认怂" });
       reveal.deltas.push({ playerId: raiser.id, fame: 2, note: "不战而胜" });
       reveal.betLines = settleBets(state, state.submit.judgment, "refund");
+      reveal.ghostLines = settleGhostBets(state, state.submit.judgment);
       log(state, "🏳️ " + defender.name + " 认怂了（信誉 -1），" + raiser.name + " 收下本轮（声望 +2）");
       if (raiser.isAI) log(state, "🗨️ " + raiser.name + "：" + pick(TAUNTS.concede, state.rng));
       checkEliminations(state, reveal);
@@ -649,6 +690,7 @@
     rpr.pages += 1;
     rpr.lies += rj.honest ? 0 : 1;
     reveal.betLines = settleBets(state, sj, "refund"); // 加注路径：原页押注退款
+    reveal.ghostLines = settleGhostBets(state, sj);
     checkEliminations(state, reveal);
     state.reveal = reveal;
     state.phase = "reveal";
@@ -712,6 +754,7 @@
       reveal.deltas.push({ playerId: raiser.id, credits: -1, note: "面对反加注认怂" });
       reveal.deltas.push({ playerId: counter.id, fame: 2, note: "反加注逼退" });
       reveal.betLines = settleBets(state, sj, "refund");
+      reveal.ghostLines = settleGhostBets(state, sj);
       log(state, "🏳️ " + raiser.name + " 面对 " + counter.name + " 的反加注认怂（信誉 -1），" +
            counter.name + " 收下本轮（声望 +2）");
       checkEliminations(state, reveal);
@@ -758,6 +801,7 @@
     rpr.lies += state.raise.judgment.honest ? 0 : 1;
     if (isHedge(state.raise.claim)) rpr.hedges += 1;
     reveal.betLines = settleBets(state, sj, "refund");
+    reveal.ghostLines = settleGhostBets(state, sj);
     checkEliminations(state, reveal);
     state.reveal = reveal;
     state.phase = "reveal";
@@ -1052,6 +1096,7 @@
     suspicionScore: suspicionScore,
     suspicionToward: suspicionToward,
     strategyAdjust: strategyAdjust,
+    placeGhostBet: placeGhostBet,
     objectiveById: objectiveById,
     OBJECTIVE_POOL: OBJECTIVE_POOL,
     alivePlayers: alivePlayers,

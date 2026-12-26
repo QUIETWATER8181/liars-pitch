@@ -364,6 +364,30 @@
 
   function stageWrap(inner, cls) { return '<div class="stage' + (cls ? " " + cls : "") + '">' + inner + "</div>"; }
 
+  /* 任务6 · 幽灵押注面板：出局玩家每轮一票（play/react 阶段可押，reveal 结算见 ghostLines） */
+  function ghostPanelHtml() {
+    var dead = game.players.filter(function (p) { return !p.alive; });
+    if (!dead.length || !game.ghostBets) return "";
+    if (game.phase !== "play" && game.phase !== "react") return "";
+    var rows = dead.map(function (p) {
+      var g = game.ghostBets[p.id];
+      return '<div class="ghost-row"><span class="ghost-name"><i class=ic-skull></i> ' + esc(p.name) + "：</span>" +
+        '<button class="chip' + (g === "honest" ? " on" : "") + '" data-act="ghost-bet" data-i="' + esc(p.id) + '" data-v="honest"' + (g ? " disabled" : "") + ">押诚实</button>" +
+        '<button class="chip' + (g === "lie" ? " on" : "") + '" data-act="ghost-bet" data-i="' + esc(p.id) + '" data-v="lie"' + (g ? " disabled" : "") + ">押说谎</button>" +
+        (g ? '<span class="dim">已押</span>' : "") + "</div>";
+    }).join("");
+    return '<div class="ghost-panel"><div class="ghost-title">👻 幽灵押注（出局玩家 · 每轮一票 · 押中 +1 声望）</div>' + rows + "</div>";
+  }
+
+  function ghostLinesHtml(lines) {
+    if (!lines || !lines.length) return "";
+    return '<div class="bet-lines"><div class="bet-lines-title">幽灵押注结算</div>' +
+      lines.map(function (b) {
+        var p = R.playerById(game, b.playerId);
+        return "<div>" + esc(p.name) + " " + esc(b.note) + (b.delta ? "（声望 +" + b.delta + "）" : "") + "</div>";
+      }).join("") + "</div>";
+  }
+
   function cardHtml(card, opts) {
     opts = opts || {};
     var t = C.TYPES[card.type] || { icon: "❔", name: "?" };
@@ -437,6 +461,7 @@
       '<button class="btn primary" data-act="submit-page">提交这一页</button></div>' +
       '<p class="tip">牌面立场由你出的牌决定。万能牌向你的声称方向洗白；但空壳页（只有万能/无关）被质疑直接判假。</p>' +
       '<p class="kbd-hint">快捷键 1–5 选牌 · Enter 提交</p>' +
+      ghostPanelHtml() +
       (speaker.objective ? '<p class="tip objective-tip"><i class=ic-target></i> 你的秘密任务：' + esc(speaker.objective.text) + (speaker.objective.done ? "（已完成 <i class=ic-check></i>）" : "") + "</p>" : "")
     );
   }
@@ -477,6 +502,7 @@
       '<button class="btn" data-act="pass">放过</button>' +
       "</div>" +
       '<p class="kbd-hint">快捷键 C 质疑 · R 加注 · P 放过 · B 循环押注</p>' +
+      ghostPanelHtml() +
       dossierHtml(speaker)
     );
   }
@@ -690,7 +716,7 @@
       revealFx.pending = true;
       revealFx.applied = false;
     }
-    return stageWrap(head + body + elim +
+    return stageWrap(head + body + elim + ghostLinesHtml(rv.ghostLines) +
       '<div class="verdict-stamp">' + esc(stampTextFor(rv)) + "</div>" +
       '<div class="stage-actions"><button class="btn primary" data-act="next-round">' + (last ? "查看最终结算" : "下一轮") + "</button></div>",
       "staged");
@@ -706,7 +732,8 @@
         "<td><span class=\"title-chip\">" + esc(R.titleFor(p)) + "</span>" +
         (p.objective ? '<div class="dim obj-line"><i class=ic-target></i> ' + esc(p.objective.text) + (p.objective.done ? " <i class=ic-check></i>" : (p.objective.blank ? "" : " <i class=ic-cross></i>")) + "</div>" : "") + "</td>" +
         "<td class=\"dim\">" + p.stats.played + " 页 · 诚实 " + p.stats.honest + " · 被抓 " + p.stats.liesCaught +
-        " · 抓谎 " + p.stats.challengesWon + " · 万能 " + p.stats.wildUsed + " · 押注 " + p.stats.betsWon + "胜" + p.stats.betsLost + "负</td></tr>";
+        " · 抓谎 " + p.stats.challengesWon + " · 万能 " + p.stats.wildUsed + " · 押注 " + p.stats.betsWon + "胜" + p.stats.betsLost + "负" +
+        (p.stats.ghostWins ? " · 幽灵押中 " + p.stats.ghostWins : "") + "</td></tr>";
     }).join("");
     var winner = R.playerById(game, game.winnerId);
     return stageWrap(
@@ -959,11 +986,28 @@
     g.textAlign = "center";
     g.fillStyle = "#8f7bb5"; g.font = "20px 'Microsoft YaHei', sans-serif";
     g.fillText("PPT 竞技场 · 把幻灯片变成声称的媒介", 360, 940);
+    // 任务7 · 结果卡片分享：canvas 走 toBlob；navigator.canShare({files}) 成立则 navigator.share，否则维持下载 PNG
+    canvas.toBlob(function (blob) {
+      if (!blob) return;
+      var file = null;
+      try { file = new File([blob], "骗子路演-战报.png", { type: "image/png" }); } catch (e) { file = null; }
+      if (file && navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
+        navigator.share({ files: [file], title: "骗子路演 · 最终战报", text: "PPT 竞技场 · 把幻灯片变成声称的媒介" })
+          .catch(function () { fallbackDownloadBlob(blob); });
+      } else {
+        fallbackDownloadBlob(blob);
+      }
+      Sfx.fame();
+    }, "image/png");
+  }
+
+  function fallbackDownloadBlob(blob) {
+    var url = URL.createObjectURL(blob);
     var a = document.createElement("a");
     a.download = "骗子路演-战报.png";
-    a.href = canvas.toDataURL("image/png");
+    a.href = url;
     a.click();
-    Sfx.fame();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
   }
 
   /* ---------- 事件（委托） ---------- */
@@ -1054,6 +1098,12 @@
       doDefendStand();
     } else if (act === "defend-concede") {
       doDefendConcede();
+    } else if (act === "ghost-bet") {
+      try {
+        R.placeGhostBet(game, t.getAttribute("data-i"), t.getAttribute("data-v"));
+        Sfx.bet();
+        render();
+      } catch (e) { showStageTip(e.message); }
     } else if (act === "next-round") {
       R.nextRound(game);
       resetTurnUI();
