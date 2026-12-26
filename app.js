@@ -364,19 +364,25 @@
 
   function stageWrap(inner, cls) { return '<div class="stage' + (cls ? " " + cls : "") + '">' + inner + "</div>"; }
 
-  /* 任务6 · 幽灵押注面板：出局玩家每轮一票（play/react 阶段可押，reveal 结算见 ghostLines） */
+  /* 任务6 · 幽灵押注面板：出局玩家每轮一票（play/react 阶段可押；reveal 阶段只读展示押注与结算） */
   function ghostPanelHtml() {
     var dead = game.players.filter(function (p) { return !p.alive; });
     if (!dead.length || !game.ghostBets) return "";
-    if (game.phase !== "play" && game.phase !== "react") return "";
+    var betting = game.phase === "play" || game.phase === "react";
+    if (!betting && game.phase !== "reveal") return "";
     var rows = dead.map(function (p) {
       var g = game.ghostBets[p.id];
+      if (!betting) {
+        return '<div class="ghost-row"><span class="ghost-name"><i class=ic-skull></i> ' + esc(p.name) + "：</span>" +
+          '<span class="dim">' + (g ? (g === "honest" ? "押了诚实" : "押了说谎") : "本轮未押") + "</span></div>";
+      }
       return '<div class="ghost-row"><span class="ghost-name"><i class=ic-skull></i> ' + esc(p.name) + "：</span>" +
         '<button class="chip' + (g === "honest" ? " on" : "") + '" data-act="ghost-bet" data-i="' + esc(p.id) + '" data-v="honest"' + (g ? " disabled" : "") + ">押诚实</button>" +
         '<button class="chip' + (g === "lie" ? " on" : "") + '" data-act="ghost-bet" data-i="' + esc(p.id) + '" data-v="lie"' + (g ? " disabled" : "") + ">押说谎</button>" +
         (g ? '<span class="dim">已押</span>' : "") + "</div>";
     }).join("");
-    return '<div class="ghost-panel"><div class="ghost-title">👻 幽灵押注（出局玩家 · 每轮一票 · 押中 +1 声望）</div>' + rows + "</div>";
+    return '<div class="ghost-panel"><div class="ghost-title">' +
+      (betting ? "👻 幽灵押注（出局玩家 · 每轮一票 · 押中 +1 声望）" : "👻 本轮幽灵押注（结算见下）") + "</div>" + rows + "</div>";
   }
 
   function ghostLinesHtml(lines) {
@@ -716,7 +722,7 @@
       revealFx.pending = true;
       revealFx.applied = false;
     }
-    return stageWrap(head + body + elim + ghostLinesHtml(rv.ghostLines) +
+    return stageWrap(head + body + elim + ghostPanelHtml() + ghostLinesHtml(rv.ghostLines) +
       '<div class="verdict-stamp">' + esc(stampTextFor(rv)) + "</div>" +
       '<div class="stage-actions"><button class="btn primary" data-act="next-round">' + (last ? "查看最终结算" : "下一轮") + "</button></div>",
       "staged");
