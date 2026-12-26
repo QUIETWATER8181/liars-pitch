@@ -65,7 +65,8 @@
       { name: "AI·老好人", isAI: true, personality: "nice" }
     ],
     maxRounds: 8,
-    credits: 3
+    credits: 3,
+    anteRaise: false // 任务4 · 加注前金（实验）：默认关，关闭时行为与旧版一致
   };
   var sel = { cardIds: [], declared: null };
   var claimDraft = "";
@@ -235,6 +236,8 @@
       "<label>初始信誉 <select class=\"mini\" data-act=\"opt-credits\">" +
       [2, 3].map(function (n) { return '<option value="' + n + '"' + (cfg.credits === n ? " selected" : "") + ">" + n + " 格</option>"; }).join("") +
       "</select></label>" +
+      '<label class="ante-toggle"><input type="checkbox" data-act="opt-ante"' + (cfg.anteRaise ? " checked" : "") +
+      "> 加注前金（实验）：加注付 1 信誉，不退</label>" +
       "</div>" +
       (lobbyMsg ? '<p class="lobby-err">' + esc(lobbyMsg) + "</p>" : "") +
       '<button class="btn primary big" data-act="start">开始对局</button>' +
@@ -285,7 +288,8 @@
     game = R.createGame({
       players: cfg.seats.map(function (s) { return { name: s.name, isAI: s.isAI, personality: s.personality }; }),
       maxRounds: cfg.maxRounds,
-      credits: cfg.credits
+      credits: cfg.credits,
+      anteRaise: cfg.anteRaise
     });
     lobbyMsg = "";
     Sfx.deal();
@@ -495,6 +499,7 @@
       '<button class="btn primary" data-act="raise-submit">提交加注</button>' +
       '<button class="btn ghost" data-act="raise-cancel">取消</button></div>' +
       '<p class="tip">加注后原出牌者必须应战或认怂。你的加注页也会被判定——别在烂牌上硬加注。</p>' +
+      (game && game.anteRaise ? '<p class="tip warn">🪙 前金 1 信誉，不退。</p>' : "") +
       '<p class="kbd-hint">快捷键 1–5 选牌 · Enter 提交 · Esc 取消</p>'
     );
   }
@@ -1242,6 +1247,7 @@
     var act = t.getAttribute("data-act");
     if (act === "seat-pers") cfg.seats[parseInt(t.getAttribute("data-i"), 10)].personality = t.value;
     else if (act === "heal") healOn = t.checked;
+    else if (act === "opt-ante") cfg.anteRaise = t.checked;
     else if (act === "reveal-toggle") { revealOn = t.checked; if (!revealOn) revealSelUid = null; render(); }
   });
 

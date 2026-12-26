@@ -192,7 +192,8 @@
       ended: false,
       winnerId: null,
       ranking: [],
-      survivorWin: false
+      survivorWin: false,
+      anteRaise: !!opts.anteRaise // 任务4 · 加注前金（实验开关，默认关）
     };
     players.forEach(function (p) {
       state.profiles[p.id] = { pages: 0, lies: 0, challenges: 0, challengeWins: 0, reveals: 0, honestReveals: 0, hedges: 0, lastChallenge: null };
@@ -542,6 +543,15 @@
     });
     if (cards.length !== ids.length) throw new Error("reactRaise: 手牌校验失败");
     var claim = String(input.claim || "").trim().slice(0, 60);
+    // 任务4 · 加注前金：开启且信誉 ≥2 扣 1 信誉（不退）；不足按信誉不足文案抛错
+    if (state.anteRaise) {
+      if (reactor.credits >= 2) {
+        reactor.credits -= 1;
+        log(state, "🪙 " + reactor.name + " 支付加注前金 1 信誉（不退）");
+      } else {
+        throw new Error("reactRaise: 信誉不足 2 格不能加注（需付前金 1 格）");
+      }
+    }
     state.raise = {
       raiserId: reactor.id,
       cards: cards,

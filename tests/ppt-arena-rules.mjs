@@ -638,4 +638,42 @@ ok("suspicionToward：当前出牌页破绽（心虚措辞）抬升疑心；无�
   assert.equal(Rules.suspicionToward(game, "p1", "nobody"), null);
 });
 
+console.log("== 任务4 · 加注前金 ==");
+
+ok("前金开启：付前金扣 1 信誉且不退；关闭时行为不变", () => {
+  const game = newGame([{ name: "A" }, { name: "B" }, { name: "C" }], { seed: 111, anteRaise: true });
+  const a = game.players[0], b = game.players[1];
+  game.speakerId = "p1";
+  a.hand = [mkCard("data", "pro")];
+  Rules.beginPlay(game);
+  Rules.submitPage(game, { cardIds: [a.hand[0].uid], declared: "pro", claim: "" });
+  const bBefore = b.credits;
+  Rules.reactRaise(game, { cardIds: [b.hand[0].uid], declared: "con", claim: "" });
+  assert.equal(b.credits, bBefore - 1, "前金扣 1 信誉");
+  Rules.resolveDefend(game, false); // A 认怂：原页押注退款，但前金不退
+  assert.equal(b.credits, bBefore - 1, "前金不退");
+  // 关闭：逐字节一致（不扣）
+  const off = newGame([{ name: "A" }, { name: "B" }], { seed: 112 });
+  const a2 = off.players[0], b2 = off.players[1];
+  off.speakerId = "p1";
+  a2.hand = [mkCard("data", "pro")];
+  Rules.beginPlay(off);
+  Rules.submitPage(off, { cardIds: [a2.hand[0].uid], declared: "pro", claim: "" });
+  const b2Before = b2.credits;
+  Rules.reactRaise(off, { cardIds: [b2.hand[0].uid], declared: "con", claim: "" });
+  assert.equal(b2.credits, b2Before, "关闭时不扣");
+});
+
+ok("前金开启且信誉不足：不能加注，抛信誉不足", () => {
+  const game = newGame([{ name: "A" }, { name: "B" }], { seed: 113, anteRaise: true });
+  const a = game.players[0], b = game.players[1];
+  game.speakerId = "p1";
+  a.hand = [mkCard("data", "pro")];
+  Rules.beginPlay(game);
+  Rules.submitPage(game, { cardIds: [a.hand[0].uid], declared: "pro", claim: "" });
+  b.credits = 1;
+  assert.throws(() => Rules.reactRaise(game, { cardIds: [b.hand[0].uid], declared: "con", claim: "" }), /信誉不足/);
+  assert.equal(b.credits, 1, "抛错不扣信誉");
+});
+
 console.log(`\n全部通过：${passed} 项测试`);

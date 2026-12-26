@@ -478,7 +478,8 @@ input.mini:focus, select.mini:focus { outline: 2px solid var(--cyan); }
 
 .signal-row { display: flex; gap: 18px; flex-wrap: wrap; margin: 10px 0; align-items: center; }
 .signal-toggle, .heal-toggle { color: var(--dim); font-size: 13px; cursor: pointer; display: inline-flex; gap: 6px; align-items: center; }
-.signal-toggle input, .heal-toggle input { accent-color: var(--amber); }
+.signal-toggle input, .heal-toggle input, .ante-toggle input { accent-color: var(--amber); }
+.ante-toggle { color: var(--dim); font-size: 13px; }
 .signal-reveal { display: flex; gap: 10px; align-items: center; margin: 8px 0; color: var(--dim); font-size: 13px; }
 .signal-reveal .pcard { cursor: default; }
 .eye {
