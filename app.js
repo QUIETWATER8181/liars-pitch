@@ -87,6 +87,14 @@
     active: false, waiting: false, available: null, // available: null 未探测 / true / false
     code: null, token: null, playerId: null, es: null, name: "", roomState: null
   };
+  // 任务5 补 · ?rooms= override：把客户端指向自建 rooms-server（静态托管如 Toy/Pages 也能联机）；默认空 = 同源相对路径
+  var ROOMS_BASE = (function () {
+    try {
+      var q = new URLSearchParams(location.search).get("rooms");
+      if (q) return q.replace(/\/*$/, "/");
+    } catch (e) { /* noop */ }
+    return "";
+  })();
 
   var POLARITY = {
     pro: { label: "支持", cls: "pol-pro" },
@@ -137,7 +145,7 @@
   function clearRoomToken() { try { localStorage.removeItem("liars-room"); } catch (e) {} }
 
   function postJson(url, body) {
-    return fetch(url, {
+    return fetch(ROOMS_BASE + url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body || {})
@@ -157,14 +165,14 @@
     if (online.available !== null) { cb(); return; }
     var done = false;
     var to = setTimeout(function () { if (!done) { done = true; online.available = false; cb(); } }, 2500);
-    fetch("api/ping", { cache: "no-store" })
+    fetch(ROOMS_BASE + "api/ping", { cache: "no-store" })
       .then(function (r) { done = true; clearTimeout(to); online.available = !!r.ok; cb(); })
       .catch(function () { done = true; clearTimeout(to); online.available = false; cb(); });
   }
 
   function openStream() {
     if (online.es) { try { online.es.close(); } catch (e) {} }
-    var es = new EventSource("api/room/stream?code=" + encodeURIComponent(online.code) + "&token=" + encodeURIComponent(online.token));
+    var es = new EventSource(ROOMS_BASE + "api/room/stream?code=" + encodeURIComponent(online.code) + "&token=" + encodeURIComponent(online.token));
     online.es = es;
     es.addEventListener("join", function (e) {
       var d = JSON.parse(e.data);
@@ -882,7 +890,7 @@
       '<div class="over-banner"><i class=ic-trophy></i> ' + esc(winner.name) + " 获胜" + (game.survivorWin ? "（存活夺冠）" : "（轮数打满，按信誉与声望排名）") + '<span class="seal seal-big">夺冠</span></div>' +
       '<table class="rank-table"><thead><tr><th></th><th>玩家</th><th>信誉</th><th>声望</th><th>称号</th><th>战绩</th></tr></thead><tbody>' + rows + "</tbody></table>" +
       '<div class="stage-actions">' +
-      '<button class="btn primary" data-act="download-card">📤 下载结果卡片</button>' +
+      '<button class="btn primary" data-act="download-card">' + ((toyState.checked && toyState.available) ? "📤 分享结果卡片" : "📤 下载结果卡片") + "</button>" +
       '<button class="btn" data-act="rematch">再来一局</button>' +
       '<button class="btn ghost" data-act="back-lobby">返回大厅</button>' +
       "</div>"
@@ -1107,6 +1115,52 @@
     }
   }
 
+  /* ---------- bilibili Toy SDK 桥（仅 Toy 内生效；Pages/本地零开销） ----------
+   * 接口对齐官方 toy.d.ts（2026-12-25 版）：window.toy 由 toy-sdk.js 注入（打包期才引入，源码不引）。
+   * App 专属能力一律 isSupport 探测 + catch 降级；不支持回退 navigator.share / 下载。 */
+  var toyState = { checked: false, available: false };
+  function toyCheck(cb) {
+    if (toyState.checked) { cb(toyState.available); return; }
+    var waited = 0;
+    (function poll() {
+      if (window.toy) {
+        toyState.checked = true; toyState.available = true;
+        try { document.body.dataset.toy = "1"; } catch (e) {}
+        applyToySafeArea();
+        cb(true);
+        return;
+      }
+      waited += 100;
+      if (waited >= 3000) { toyState.checked = true; toyState.available = false; cb(false); return; }
+      setTimeout(poll, 100);
+    })();
+  }
+  function toySupport(ability) {
+    return new Promise(function (resolve) {
+      try {
+        var p = window.toy && window.toy.isSupport(ability);
+        if (p && p.then) p.then(function (v) { resolve(!!v); }, function () { resolve(false); });
+        else resolve(false);
+      } catch (e) { resolve(false); }
+    });
+  }
+  // 安全区适配（2026-12-14 起新版详情页强制）：读 safeArea 写 CSS 变量
+  function applyToySafeArea() {
+    try {
+      var r = document.documentElement.style;
+      var apply = function (sa) {
+        if (!sa) return;
+        r.setProperty("--toy-safe-top", sa.top + "px");
+        r.setProperty("--toy-safe-bottom", sa.bottom + "px");
+      };
+      var p = window.toy.getContainerState && window.toy.getContainerState();
+      if (p && p.then) p.then(function (s) { apply(s && s.safeArea); }, function () {});
+      if (window.toy.onContainerChange) {
+        try { window.toy.onContainerChange(function (st) { apply(st && st.safeArea); }); } catch (e) {}
+      }
+    } catch (e) { /* noop */ }
+  }
+
   /* ---------- 结果卡片 PNG ---------- */
 
   function downloadResultCard() {
@@ -1143,16 +1197,46 @@
     // 任务7 · 结果卡片分享：canvas 走 toBlob；navigator.canShare({files}) 成立则 navigator.share，否则维持下载 PNG
     canvas.toBlob(function (blob) {
       if (!blob) return;
-      var file = null;
-      try { file = new File([blob], "骗子路演-战报.png", { type: "image/png" }); } catch (e) { file = null; }
-      if (file && navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
-        navigator.share({ files: [file], title: "骗子路演 · 最终战报", text: "PPT 竞技场 · 把幻灯片变成声称的媒介" })
-          .catch(function () { fallbackDownloadBlob(blob); });
-      } else {
-        fallbackDownloadBlob(blob);
-      }
       Sfx.fame();
+      toyCheck(function (inToy) {
+        if (inToy) {
+          // Toy 内：分享图本身（原生分享面板）→ 存相册 → 下载，逐级降级
+          var dataUrl = canvas.toDataURL("image/png");
+          toySupport("sharePicture").then(function (ok) {
+            if (ok) {
+              try {
+                var sp = window.toy.sharePicture({ base64Data: dataUrl });
+                if (sp && sp.catch) sp.catch(function () { toySaveOrDownload(blob, dataUrl); });
+                return;
+              } catch (e) { /* 落到存相册/下载 */ }
+            }
+            toySaveOrDownload(blob, dataUrl);
+          });
+          return;
+        }
+        var file = null;
+        try { file = new File([blob], "骗子路演-战报.png", { type: "image/png" }); } catch (e) { file = null; }
+        if (file && navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
+          navigator.share({ files: [file], title: "骗子路演 · 最终战报", text: "PPT 竞技场 · 把幻灯片变成声称的媒介" })
+            .catch(function () { fallbackDownloadBlob(blob); });
+        } else {
+          fallbackDownloadBlob(blob);
+        }
+      });
     }, "image/png");
+  }
+
+  function toySaveOrDownload(blob, dataUrl) {
+    toySupport("saveImageToAlbum").then(function (ok) {
+      if (ok) {
+        try {
+          var p = window.toy.saveImageToAlbum({ base64Data: dataUrl, hintMsg: "保存结果卡片到相册，回评论区晒一局" });
+          if (p && p.catch) p.catch(function () { fallbackDownloadBlob(blob); });
+          return;
+        } catch (e) { /* 落到下载 */ }
+      }
+      fallbackDownloadBlob(blob);
+    });
   }
 
   function fallbackDownloadBlob(blob) {
@@ -1562,4 +1646,5 @@
   });
 
   render();
+  toyCheck(function () {}); // 启动即探测 Toy 环境（非 Toy 三秒后 no-op）
 })();

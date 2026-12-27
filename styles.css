@@ -95,6 +95,8 @@ body::after {
 }
 
 #app { max-width: 1080px; margin: 0 auto; padding: 18px 16px 46px; position: relative; z-index: 4; }
+/* Toy 容器安全区（SDK 桥把 safeArea 写入 CSS 变量；非 Toy 环境零开销） */
+body[data-toy="1"] #app { padding-top: calc(64px + var(--toy-safe-top, 0px)); padding-bottom: calc(64px + var(--toy-safe-bottom, 0px)); }
 
 /* ---------- 像素面板通用：硬边框 + 硬阴影 + 角 notch ---------- */
 
