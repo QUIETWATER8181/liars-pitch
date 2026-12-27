@@ -10,6 +10,7 @@
 
   var R = window.LiarRules;
   var C = window.LiarCards;
+  var S = window.LiarScoreboard; // 排行榜计分（纯逻辑，三环境共用）
 
   /* ---------- 音效（WebAudio 合成，零素材） ---------- */
 
@@ -875,6 +876,7 @@
   function aliveCount() { return game.players.filter(function (p) { return p.alive; }).length; }
 
   function renderOverStage() {
+    lbEnsureOver(); // 终局：一次性提交（Toy solo / 本机占位）+ 拉榜（房间由服务器结算）
     var rows = game.ranking.map(function (p, i) {
       var medal = i === 0 ? "<i class=ic-trophy></i>" : i === 1 ? "<i class=ic-star></i>" : i === 2 ? "<i class=ic-star></i>" : (i + 1) + ".";
       return "<tr" + (i === 0 ? ' class="champ"' : "") + "><td>" + medal + "</td><td>" + esc(p.name) + (p.alive ? "" : " <i class=ic-skull></i>") + "</td>" +
@@ -889,6 +891,7 @@
     return stageWrap(
       '<div class="over-banner"><i class=ic-trophy></i> ' + esc(winner.name) + " 获胜" + (game.survivorWin ? "（存活夺冠）" : "（轮数打满，按信誉与声望排名）") + '<span class="seal seal-big">夺冠</span></div>' +
       '<table class="rank-table"><thead><tr><th></th><th>玩家</th><th>信誉</th><th>声望</th><th>称号</th><th>战绩</th></tr></thead><tbody>' + rows + "</tbody></table>" +
+      lbPanelHtml() +
       '<div class="stage-actions">' +
       '<button class="btn primary" data-act="download-card">' + ((toyState.checked && toyState.available) ? "📤 分享结果卡片" : "📤 下载结果卡片") + "</button>" +
       '<button class="btn" data-act="rematch">再来一局</button>' +
@@ -1248,6 +1251,391 @@
     setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
   }
 
+  /* ---------- 排行榜（交接 2026-12-27）：三环境共用一块面板，路由藏在 LB ----------
+   * 路由：联机房间（online.active）→ rooms-server 自建榜（服务器终局权威提交）；
+   *       否则 window.toy 可用 → B 站 Toy SDK 平台榜（仅 solo 局提交）；
+   *       否则 → localStorage「本机最佳」占位。
+   * 取数纪律：进 over 拉一次 + 切榜位拉一次；会话级缓存；无轮询（只在 307044 时指数退避重试）。
+   * 307044（限流）→ 指数退避 + "Too hot, try again later" toast；限流 ≠ 未上榜（Toy 以 ranked 判据）。
+   */
+  var LB_LOCAL_KEY = "liars-lb-best";
+  var lbCache = {}; // env:board:period -> Promise<result>
+  var lbState = {
+    game: null, board: 1, env: null, loading: false, result: null, error: "", errorKind: "",
+    submitState: "idle", submitMsg: "", reqSeq: 0, toastTimer: null
+  };
+
+  function lbIsRateLimited(err) {
+    return !!(err && err.type === "http_error" && err.code === 307044);
+  }
+
+  // 只对 307044 做指数退避重试（1s/2s/4s + 抖动）；其他错误立即抛出。不用于轮询。
+  function lbWithBackoff(fn) {
+    return new Promise(function (resolve, reject) {
+      var attempt = 0;
+      (function run() {
+        var p;
+        try { p = fn(); } catch (e) { reject(e); return; }
+        Promise.resolve(p).then(resolve, function (err) {
+          if (!lbIsRateLimited(err) || attempt >= 3) { reject(err); return; }
+          lbToast("Too hot, try again later"); // 307044：退避重试 + 提示玩家
+          var delay = 1000 * Math.pow(2, attempt) + Math.random() * 1000;
+          attempt += 1;
+          setTimeout(run, delay);
+        });
+      })();
+    });
+  }
+
+  function lbToast(msg) {
+    var el = document.getElementById("lb-toast");
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "lb-toast";
+      el.className = "lb-toast";
+      document.body.appendChild(el);
+    }
+    el.textContent = msg;
+    el.classList.add("show");
+    if (lbState.toastTimer) clearTimeout(lbState.toastTimer);
+    lbState.toastTimer = setTimeout(function () { el.classList.remove("show"); }, 4000);
+  }
+
+  function lbEnv(cb) {
+    if (online.active) { cb("rooms"); return; }
+    toyCheck(function (inToy) { cb(inToy ? "toy" : "local"); });
+  }
+
+  /* ----- 本机占位（localStorage 个人最佳；UI 明示「占位」） ----- */
+
+  function lbLocalRead() {
+    try {
+      var raw = localStorage.getItem(LB_LOCAL_KEY);
+      var obj = raw ? JSON.parse(raw) : null;
+      return obj && typeof obj === "object" ? obj : {};
+    } catch (e) { return {}; }
+  }
+
+  function lbLocalSubmit(rows) {
+    try {
+      var best = lbLocalRead();
+      rows.forEach(function (r) {
+        var key = String(r.board);
+        best[key] = S.bestEntry(best[key], { score: r.score, note: r.note, ts: Date.now() });
+      });
+      localStorage.setItem(LB_LOCAL_KEY, JSON.stringify(best));
+      return true;
+    } catch (e) { return false; }
+  }
+
+  function lbLocalFetch(board, period) {
+    var best = lbLocalRead();
+    var e = best[String(board)];
+    var list = [];
+    if (e && typeof e.score === "number") {
+      list.push({ rank: 1, nickname: "我（本机）", avatar: "", score: e.score, note: e.note || "" });
+    }
+    var my = list.length ? { ranked: true, rank: 1, score: list[0].score, note: list[0].note } : { ranked: false, rank: 0, score: 0, note: "" };
+    return Promise.resolve({ env: "local", board: board, period: period, total: list.length, list: list, my: my });
+  }
+
+  /* ----- Toy（B 站平台榜）：submitScore ×3 / getRankInfo + getMyRank（旧宿主降级 getRankList） ----- */
+
+  function lbToyRankList(req) {
+    if (!window.toy || typeof window.toy.getRankList !== "function") return Promise.reject({ type: "unsupported" });
+    return lbWithBackoff(function () { return window.toy.getRankList(req); }).then(function (list) {
+      return { list: list || [], total: null };
+    });
+  }
+
+  function lbToyFetch(board, period) {
+    var req = { board: board, period: period, limit: 10, withScoreNote: true };
+    var listP = toySupport("getRankInfo").then(function (ok) {
+      if (ok && window.toy && typeof window.toy.getRankInfo === "function") {
+        return lbWithBackoff(function () { return window.toy.getRankInfo(req); }).then(function (r) {
+          return { list: (r && r.list) || [], total: (r && typeof r.total === "number") ? r.total : null };
+        }, function (err) {
+          if (err && err.type === "unsupported") return lbToyRankList(req);
+          throw err;
+        });
+      }
+      return lbToyRankList(req);
+    });
+    var myP = (window.toy && typeof window.toy.getMyRank === "function")
+      ? lbWithBackoff(function () { return window.toy.getMyRank({ board: board, period: period, withScoreNote: true }); }).then(function (m) {
+          return { ranked: !!(m && m.ranked), rank: (m && m.rank) || 0, score: (m && m.score) || 0, note: (m && m.scoreNote) || "" };
+        }, function (err) {
+          if (lbIsRateLimited(err)) lbToast("Too hot, try again later");
+          return null;
+        })
+      : Promise.resolve(null);
+    return Promise.all([listP, myP]).then(function (arr) {
+      var info = arr[0];
+      return {
+        env: "toy", board: board, period: period, total: info.total,
+        list: (info.list || []).map(function (it, i) {
+          return { rank: it.rank || (i + 1), nickname: it.nickname || "玩家", avatar: it.avatar || "", score: it.score, note: it.scoreNote || "" };
+        }),
+        my: arr[1]
+      };
+    });
+  }
+
+  function lbToySubmit(scores) {
+    if (!window.toy || typeof window.toy.submitScore !== "function") return Promise.reject({ type: "unsupported" });
+    var chain = Promise.resolve();
+    scores.forEach(function (row) {
+      chain = chain.then(function () {
+        return lbWithBackoff(function () {
+          return window.toy.submitScore({ board: row.board, score: row.score, scoreNote: row.note });
+        });
+      });
+    });
+    return chain;
+  }
+
+  /* ----- rooms-server 自建榜 ----- */
+
+  function lbRoomsFetch(board, period) {
+    var url = ROOMS_BASE + "api/leaderboard?board=" + encodeURIComponent(board) + "&period=" + encodeURIComponent(period);
+    if (online.active && online.token) url += "&token=" + encodeURIComponent(online.token);
+    return fetch(url, { cache: "no-store" }).then(function (r) {
+      return r.json().then(function (d) {
+        if (!r.ok || !d || d.error) throw new Error((d && d.error) || ("HTTP " + r.status));
+        return {
+          env: "rooms", board: board, period: period,
+          total: typeof d.total === "number" ? d.total : null,
+          list: (d.list || []).map(function (it) {
+            return { rank: it.rank, nickname: it.nickname || "玩家", avatar: "", score: it.score, note: it.note || "" };
+          }),
+          my: d.my ? { ranked: !!d.my.ranked, rank: d.my.rank || 0, score: d.my.score || 0, note: d.my.note || "" } : null
+        };
+      });
+    });
+  }
+
+  function lbFetch(env, board, period) {
+    if (env === "toy") return lbToyFetch(board, period);
+    if (env === "rooms") return lbRoomsFetch(board, period);
+    return lbLocalFetch(board, period);
+  }
+
+  function lbLoad(board) {
+    var seq = ++lbState.reqSeq;
+    lbState.loading = true;
+    lbState.error = "";
+    lbState.errorKind = "";
+    lbEnv(function (env) {
+      if (seq !== lbState.reqSeq) return;
+      lbState.env = env;
+      var key = env + ":" + board + ":all";
+      var p = lbCache[key];
+      if (!p) {
+        p = lbFetch(env, board, "all");
+        lbCache[key] = p;
+        p.catch(function () { if (lbCache[key] === p) delete lbCache[key]; });
+      }
+      p.then(function (res) {
+        if (seq !== lbState.reqSeq) return;
+        lbState.loading = false;
+        lbState.result = res;
+        render();
+      }, function (err) {
+        if (seq !== lbState.reqSeq) return;
+        lbState.loading = false;
+        lbState.result = null;
+        if (lbIsRateLimited(err)) {
+          lbState.errorKind = "rate";
+          lbState.error = "Too hot, try again later";
+          lbToast("Too hot, try again later");
+        } else if (err && err.type === "unsupported") {
+          lbState.errorKind = "unsupported";
+          lbState.error = "当前版本暂不支持排行榜";
+        } else {
+          lbState.errorKind = "error";
+          lbState.error = "排行榜加载失败，请稍后再试";
+        }
+        render();
+      });
+    });
+  }
+
+  function lbResetForNewGame() {
+    lbState.game = game;
+    lbState.board = 1;
+    lbState.result = null;
+    lbState.error = "";
+    lbState.errorKind = "";
+    lbState.loading = false;
+    lbState.submitState = "idle";
+    lbState.submitMsg = "";
+    lbCache = {};
+    lbState.reqSeq += 1;
+  }
+
+  // 终局一次性提交：Toy 仅 solo（1 真人 + AI）；本地占位；房间由服务器权威结算（客户端不提交）
+  function lbSubmitIfNeeded() {
+    var g = game;
+    lbState.submitState = "submitting";
+    lbState.submitMsg = "";
+    lbState.loading = true;
+    lbEnv(function (env) {
+      if (lbState.game !== g) return;
+      lbState.env = env;
+      if (env === "toy") {
+        var pid = S.soloPlayerId(g);
+        if (!pid) {
+          lbState.submitState = "skipped";
+          lbState.submitMsg = "排行榜仅 solo 模式（1 真人 + AI），本局不提交";
+          lbState.loading = false;
+          lbLoad(lbState.board);
+          return;
+        }
+        lbToySubmit(S.boardsFor(g, pid)).then(function () {
+          if (lbState.game !== g) return;
+          lbState.submitState = "done";
+          lbState.submitMsg = "已提交 B站排行榜（3 榜）";
+          lbCache = {};
+          lbState.loading = false;
+          lbLoad(lbState.board);
+        }, function (err) {
+          if (lbState.game !== g) return;
+          lbState.submitState = "failed";
+          lbState.submitMsg = "成绩提交失败，请稍后重试";
+          if (lbIsRateLimited(err)) lbToast("Too hot, try again later");
+          lbCache = {};
+          lbState.loading = false;
+          lbLoad(lbState.board);
+        });
+      } else if (env === "rooms") {
+        lbState.submitState = "done";
+        lbState.submitMsg = "本局成绩由房间服务器自动结算";
+        lbState.loading = false;
+        lbLoad(lbState.board);
+      } else {
+        var lid = S.localSubjectId(g);
+        var okLocal = lbLocalSubmit(lid ? S.boardsFor(g, lid) : []);
+        lbState.submitState = okLocal ? "done" : "failed";
+        lbState.submitMsg = okLocal ? "已记入本机最佳（占位）" : "本机存储不可用（占位）";
+        lbCache = {};
+        lbState.loading = false;
+        lbLoad(lbState.board);
+      }
+    });
+  }
+
+  function lbEnsureOver() {
+    if (lbState.game !== game) {
+      lbResetForNewGame();
+      lbSubmitIfNeeded();
+    } else if (!lbState.result && !lbState.loading && !lbState.error && lbState.submitState !== "submitting") {
+      lbLoad(lbState.board);
+    }
+  }
+
+  function lbShowBoard(board) {
+    if (S.ENABLED_BOARDS.indexOf(board) < 0) return;
+    if (lbState.board === board && (lbState.result || lbState.loading)) return;
+    lbState.board = board;
+    lbState.result = null;
+    lbState.error = "";
+    lbState.errorKind = "";
+    lbState.loading = false;
+    lbLoad(board);
+    render();
+  }
+
+  function lbRetry() {
+    lbState.result = null;
+    lbState.error = "";
+    lbState.errorKind = "";
+    lbState.loading = false;
+    lbLoad(lbState.board);
+    render();
+  }
+
+  function lbClear() {
+    lbEnv(function (env) {
+      if (env === "toy") {
+        lbState.loading = true;
+        lbState.result = null;
+        lbState.error = "";
+        lbState.errorKind = "";
+        render();
+        lbWithBackoff(function () { return window.toy.clearScore({ boards: [1, 2, 3] }); }).then(function () {
+          lbCache = {};
+          lbState.loading = false;
+          lbState.submitMsg = "已清除我的 B站榜单成绩";
+          lbLoad(lbState.board);
+        }, function (err) {
+          lbState.loading = false;
+          lbState.errorKind = lbIsRateLimited(err) ? "rate" : "error";
+          lbState.error = lbIsRateLimited(err) ? "Too hot, try again later" : "清除失败，请稍后再试";
+          if (lbIsRateLimited(err)) lbToast("Too hot, try again later");
+          render();
+        });
+      } else if (env === "local") {
+        try { localStorage.removeItem(LB_LOCAL_KEY); } catch (e) { /* noop */ }
+        lbCache = {};
+        lbState.loading = false;
+        lbState.result = null;
+        lbState.submitMsg = "已清除本机最佳（占位）";
+        lbLoad(lbState.board);
+      }
+    });
+  }
+
+  function lbAvatarHtml(it) {
+    if (it.avatar) return '<img class="lb-avatar" src="' + esc(it.avatar) + '" alt="" loading="lazy">';
+    return '<span class="lb-avatar lb-avatar-ph">' + esc(String(it.nickname || "?").slice(0, 1)) + "</span>";
+  }
+
+  function lbPanelHtml() {
+    var env = lbState.env;
+    var envLabel = env === "toy" ? "B站排行榜" : env === "rooms" ? "房间服务器榜 · 权威结算" : env === "local" ? "本机最佳（占位）" : "排行榜";
+    var tabs = S.BOARDS.map(function (b) {
+      return '<button class="lb-tab' + (lbState.board === b.board ? " on" : "") + '" data-act="lb-board" data-v="' + b.board + '" title="' + esc(b.desc) + '">' + esc(b.name) + "</button>";
+    }).join("");
+    var html = '<div class="lb-panel" data-env="' + esc(env || "") + '">' +
+      '<div class="lb-head"><span class="lb-title">🏆 排行榜</span><span class="lb-source">' + esc(envLabel) + "</span></div>" +
+      '<div class="lb-tabs">' + tabs + "</div>";
+    if (lbState.submitState === "submitting") {
+      html += '<div class="lb-submit">正在提交本局成绩…</div>';
+    } else if (lbState.submitMsg) {
+      html += '<div class="lb-submit">' + esc(lbState.submitMsg) + "</div>";
+    }
+    if (lbState.loading) {
+      html += '<div class="lb-loading">加载中…</div>';
+    } else if (lbState.error) {
+      html += '<div class="lb-error">' + esc(lbState.error) + ' <button class="chip" data-act="lb-retry">重试</button></div>';
+    } else if (lbState.result) {
+      var r = lbState.result;
+      var rows = r.list.slice(0, 10).map(function (it) {
+        return '<li class="lb-row"><span class="lb-rank">' + esc(it.rank) + "</span>" + lbAvatarHtml(it) +
+          '<span class="lb-name">' + esc(it.nickname) + '</span><span class="lb-score">' + esc(it.score) + "</span>" +
+          (it.note ? '<span class="lb-note">' + esc(it.note) + "</span>" : "") + "</li>";
+      }).join("");
+      html += '<ol class="lb-list">' + (rows || '<li class="lb-empty">还没有人上榜，来当第一个骗子。</li>') + "</ol>";
+      var meta = [];
+      if (r.total != null) meta.push("参与 " + r.total + " 人");
+      if (env === "local") meta.push("本机占位数据，不代表平台榜");
+      if (env === "toy") meta.push("仅 solo 模式提交");
+      if (meta.length) html += '<div class="lb-meta">' + esc(meta.join(" · ")) + "</div>";
+      if (r.my) {
+        var my = r.my;
+        html += '<div class="lb-my"><span class="lb-my-label">' + (env === "local" ? "本机最佳" : "我的名次") + "</span>" +
+          (my.ranked
+            ? '<span class="lb-rank">' + esc(my.rank) + '</span><span class="lb-score">' + esc(my.score) + "</span>" + (my.note ? '<span class="lb-note">' + esc(my.note) + "</span>" : "")
+            : '<span class="dim">未上榜</span>') + "</div>";
+      } else {
+        html += '<div class="lb-my"><span class="lb-my-label">我的名次</span><span class="dim">暂不可查</span></div>';
+      }
+      if (env === "toy") html += '<div class="lb-actions"><button class="chip" data-act="lb-clear">清除我的成绩</button></div>';
+      if (env === "local") html += '<div class="lb-actions"><button class="chip" data-act="lb-clear">清除本机记录</button></div>';
+    }
+    return html + "</div>";
+  }
+
   /* ---------- 事件（委托） ---------- */
 
   function currentBetKey() {
@@ -1387,6 +1775,15 @@
       if (revealFx.timer) { clearTimeout(revealFx.timer); revealFx.timer = null; }
       revealFx.key = null; revealFx.pending = false; revealFx.applied = false;
       render();
+    } else if (act === "lb-board") {
+      lbShowBoard(parseInt(t.getAttribute("data-v"), 10));
+    } else if (act === "lb-retry") {
+      lbRetry();
+    } else if (act === "lb-clear") {
+      var clearMsg = lbState.env === "toy"
+        ? "确认清除我的全部 B站榜单成绩？清除后仍可重新提交。"
+        : "确认清除本机最佳记录（占位）？";
+      if (window.confirm(clearMsg)) lbClear();
     }
   });
 
