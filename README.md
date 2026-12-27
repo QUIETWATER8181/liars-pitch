@@ -25,6 +25,7 @@ Pure static, zero backend, zero dependencies, zero network calls — works offli
 - **定价**：说谎被抓 -1（含万能翻倍 -2）；质疑失败 -1。无人质疑时说谎页声望 = max(2, 4 − 破绽数)；诚实页 +1。
 - **变现与秘密目标**：声望 ≥3 可花 2 声望回 1 信誉；开局每人一张秘密任务，终局完成 +2 声望。
 - **胜负**：信誉归零出局；活到最后，或轮数打满后信誉 + 声望最高者夺冠。
+- **排行榜（终局）**：三榜 = 夺冠声望（终局声望）/ 骗术大师（骗过 +10、被抓 -5）/ 人间测谎仪（抓谎 +10、手滑 -2）。Toy 端仅 solo 局提交 B 站平台榜；联机房间由服务器按权威终局结算并持久化到 `leaderboard.json`；纯静态端用 localStorage「本机最佳（占位）」。
 
 ## 本地运行 · Run locally
 
@@ -37,10 +38,15 @@ python -m http.server 8080
 ## 测试 · Tests
 
 ```bash
-node tests/ppt-arena-rules.mjs                      # 规则引擎冒烟，27/27
+node tests/ppt-arena-rules.mjs                      # 规则引擎冒烟，33/33
+node tests/ppt-arena-scoreboard.mjs                 # 排行榜计分纯函数，15 项
+node tests/lb-server-e2e.mjs                        # 联机自建榜：权威提交/period/重启持久化（无需浏览器）
 # 浏览器端到端（需先起无头 Chrome 带 CDP，如 --remote-debugging-port=9223）：
 node tests/ppt-arena-browser-smoke.mjs <页面URL> 9223   # 大厅/对局/亮牌/全 AI 观战
 node tests/ppt-arena-card-layout.mjs <页面URL> 9223     # 卡片等宽等高回归（多视口）
+node tests/rooms-e2e.mjs 9223                            # 联机房间完整一轮/掉线接管
+node tests/toy-lb-mock.mjs 9223                          # Toy mock 提交/307044/降级/清除 + 静态端占位
+node tests/lb-rooms-ui.mjs 9223                          # 联机终局排行榜面板
 ```
 
 ## 结构 · Layout
@@ -49,8 +55,11 @@ node tests/ppt-arena-card-layout.mjs <页面URL> 9223     # 卡片等宽等高�
 |---|---|
 | `index.html` | 入口 |
 | `rules.js` | 纯逻辑规则引擎：状态机 / 判定 / 发牌 / 押注 / AI 人格与跨轮记忆（rng 可注入，node 可 require） |
+| `scoreboard.js` | 排行榜纯逻辑（UMD）：三榜公式 / 自动 note / solo 门控 / 北京时间 period 分桶 / 自建榜排序与历史最高分 |
 | `cards.js` | 内容层：8 命题 ×（4 支持 / 3 反驳 / 3 无关）= 80 证据卡 + 万能卡，纯数据可扩展 |
 | `app.js` | UI：大厅 / 牌桌 / 幕布 / 亮牌 / 结算、WebAudio 合成音效、结果卡片 PNG |
+| `rooms-server.mjs` | 可选联机服务器（node stdlib）：权威对局 + SSE + 自建排行榜持久化 |
+| `toy-pack.mjs` | bilibili Toy 打包（注入 SDK 标签、裁剪 UGC 输入/联机块、stored-zip） |
 | `styles.css` | 像素 CRT 美术系统（扫描线 / 颗粒 / 暗角 / 棋盘抖动） |
 | `assets/` | 像素 sprite：`mask.png` / `cardback.png` |
 | `gen_sprites.py` | 程序化生成上述 sprite（Pillow，NEAREST 放大），重跑即再生 |
