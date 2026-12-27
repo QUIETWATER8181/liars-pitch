@@ -26,7 +26,12 @@ function argNum(name, def) {
   const i = argv.indexOf("--" + name);
   return i >= 0 && argv[i + 1] ? parseInt(argv[i + 1], 10) : def;
 }
+function argStr(name, def) {
+  const i = argv.indexOf("--" + name);
+  return i >= 0 && argv[i + 1] ? argv[i + 1] : def;
+}
 const PORT = argNum("port", 8787);
+const HOST = argStr("host", "0.0.0.0"); // 默认全网卡绑定=局域网即战力；仅本机用 --host 127.0.0.1
 const TURN_MS = argNum("turn-ms", 60000);
 const GRACE_MS = argNum("grace-ms", 15000);
 
@@ -576,8 +581,9 @@ setInterval(() => {
   });
 }, 15000).unref();
 
-server.listen(PORT, "127.0.0.1", () => {
+server.listen(PORT, HOST, () => {
   const addr = server.address();
-  console.log("LISTENING " + addr.port);
+  console.log("LISTENING " + addr.port + " host " + HOST);
   console.log("turn-ms " + TURN_MS + " · grace-ms " + GRACE_MS);
+  if (HOST !== "127.0.0.1") console.log("提示：已绑全网卡，仅限可信局域网使用；公网请置后反向代理/隧道。仅本机：--host 127.0.0.1");
 });
