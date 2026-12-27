@@ -50,7 +50,7 @@ if (!flag("keep-online")) {
 if (!appJs.includes("window.toy")) fail("app.js 未见 window.toy 引用（Toy 桥缺失）");
 files.set("app.js", Buffer.from(appJs, "utf8"));
 
-for (const rel of ["styles.css", "cards.js", "rules.js", "assets/mask.png", "assets/cardback.png"]) {
+for (const rel of ["styles.css", "cards.js", "rules.js", "scoreboard.js", "assets/mask.png", "assets/cardback.png"]) {
   files.set(rel, readSrc(rel));
 }
 
