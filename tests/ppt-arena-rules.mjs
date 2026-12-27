@@ -146,6 +146,8 @@ ok("应战失败双扣：应战 -2 + 原页说谎（万能翻倍）-2，两段�
   assert.equal(a.credits, 1, "应战 -2 与原页翻倍 -2 都应生效");
   assert.equal(a.alive, true);
   assert.equal(a.stats.liesCaught, 1);
+  assert.equal(a.stats.challengesMade, 1, "应战也算一次质疑");
+  assert.equal(a.stats.challengesWon, 0, "应战失败不计抓谎成功");
   assert.equal(b.credits, bBefore);
   assert.equal(b.fame, 2, "加注站得住 +2");
 });
@@ -164,6 +166,8 @@ ok("应战成功（加注者说谎）：加注者 -1，守牌者 +2 声望；守
   assert.equal(b.credits, 2, "加注谎言被抓 -1");
   assert.equal(a.credits, aBefore, "原页诚实不罚");
   assert.equal(a.fame, 2, "应战成功 +2");
+  assert.equal(a.stats.challengesMade, 1);
+  assert.equal(a.stats.challengesWon, 1, "应战抓到加注谎言计入 stats.challengesWon");
   assert.equal(game.phase, "reveal");
   assert.equal(game.reveal.mode, "raise-stand");
 });
@@ -298,6 +302,8 @@ ok("档案：被抓说谎计入骗率（≥2 页才生效）；质疑成功计�
   assert.equal(game.profiles.p1.lies, 1);
   assert.equal(game.profiles.p1.pages, 1);
   assert.equal(game.profiles.p2.challengeWins, 1);
+  assert.equal(game.players[1].stats.challengesMade, 1);
+  assert.equal(game.players[1].stats.challengesWon, 1);
   assert.equal(Rules.bluffRate(game, "p1"), -1, "单页样本不计骗率");
   // 第二轮再被骗一次 → 骗率生效
   Rules.nextRound(game);
@@ -310,6 +316,8 @@ ok("档案：被抓说谎计入骗率（≥2 页才生效）；质疑成功计�
   assert.equal(game.profiles.p1.pages, 2);
   assert.equal(Rules.bluffRate(game, "p1"), 1);
   assert.equal(game.profiles.p2.challengeWins, 2);
+  assert.equal(game.players[1].stats.challengesMade, 2);
+  assert.equal(game.players[1].stats.challengesWon, 2);
 });
 
 console.log("== 终局与记忆 ==");
@@ -610,6 +618,8 @@ ok("反加注应战（反加注页说谎）：反加注者 -1、原页说谎再 
   Rules.resolveCounterDefend(game, true); // B 应战抓到 A 反加注谎言
   assert.equal(a.credits, aBefore - 2, "反加注谎 -1 + 原页谎 -1 = -2");
   assert.equal(b.fame, 2, "抓反加注谎 +2");
+  assert.equal(b.stats.challengesMade, 1);
+  assert.equal(b.stats.challengesWon, 1, "应战反加注抓到谎言计入 stats.challengesWon");
 });
 
 console.log("== 任务2 · 疑心表 ==");

@@ -521,6 +521,7 @@
     var j = state.submit.judgment;
     var pr = profile(state, reactor.id);
     pr.challenges += 1;
+    reactor.stats.challengesMade += 1; // 排行榜「人间测谎仪」与 titleFor 依赖这两项累计
     var deltas = [];
     if (j.honest) {
       reactor.credits -= 1;
@@ -533,6 +534,7 @@
       speaker.credits -= penalty;
       speaker.stats.liesCaught += 1;
       pr.challengeWins += 1;
+      reactor.stats.challengesWon += 1;
       reactor.fame += 2;
       deltas.push({ playerId: speaker.id, credits: -penalty, note: j.wildInvolved ? "谎言被抓（万能翻倍）" : "谎言被抓" });
       deltas.push({ playerId: reactor.id, fame: 2, note: "抓谎成功" });
@@ -643,6 +645,7 @@
     var rpr = profile(state, raiser.id);
     var dpr = profile(state, defender.id);
     dpr.challenges += 1;
+    defender.stats.challengesMade += 1;
     if (rj.honest) {
       defender.credits -= 2;
       raiser.fame += 2;
@@ -654,6 +657,7 @@
       raiser.credits -= rpenalty;
       raiser.stats.liesCaught += 1;
       dpr.challengeWins += 1;
+      defender.stats.challengesWon += 1;
       defender.fame += 2;
       reveal.deltas.push({ playerId: raiser.id, credits: -rpenalty, note: rj.wildInvolved ? "加注谎言被抓（万能翻倍）" : "加注谎言被抓" });
       reveal.deltas.push({ playerId: defender.id, fame: 2, note: "应战成功" });
@@ -767,6 +771,7 @@
     var rpr = profile(state, raiser.id);
     var cpr = profile(state, counter.id);
     rpr.challenges += 1;
+    raiser.stats.challengesMade += 1;
     if (crj.honest) {
       raiser.credits -= 2;
       counter.fame += 2;
@@ -778,6 +783,7 @@
       counter.credits -= cpen;
       counter.stats.liesCaught += 1;
       rpr.challengeWins += 1;
+      raiser.stats.challengesWon += 1;
       raiser.fame += 2;
       reveal.deltas.push({ playerId: counter.id, credits: -cpen, note: crj.wildInvolved ? "反加注谎言被抓（万能翻倍）" : "反加注谎言被抓" });
       reveal.deltas.push({ playerId: raiser.id, fame: 2, note: "抓反加注谎成功" });
