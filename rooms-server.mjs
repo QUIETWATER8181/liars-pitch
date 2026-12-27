@@ -19,6 +19,7 @@ import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
 const R = require("./rules.js");
+const S = require("./scoreboard.js"); // 与客户端同一份计分规则（三榜公式 / period 分桶 / 排序）
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const argv = process.argv.slice(2);
@@ -34,6 +35,71 @@ const PORT = argNum("port", 8787);
 const HOST = argStr("host", "0.0.0.0"); // 默认全网卡绑定=局域网即战力；仅本机用 --host 127.0.0.1
 const TURN_MS = argNum("turn-ms", 60000);
 const GRACE_MS = argNum("grace-ms", 15000);
+// 自建榜持久化：默认服务器工作目录 leaderboard.json（含玩家昵称与 token，已 gitignore，绝不静态托管）
+const LB_FILE = path.resolve(argStr("lb-file", path.join(process.cwd(), "leaderboard.json")));
+
+/* ---------- 排行榜持久化（原子写 tmp + rename） ---------- */
+
+function emptyLeaderboard() { return { boards: {} }; }
+
+function loadLeaderboard() {
+  try {
+    if (!fs.existsSync(LB_FILE)) return emptyLeaderboard();
+    const obj = JSON.parse(fs.readFileSync(LB_FILE, "utf8"));
+    if (!obj || typeof obj !== "object" || !obj.boards || typeof obj.boards !== "object") return emptyLeaderboard();
+    return obj;
+  } catch (e) {
+    logServer("leaderboard load failed: " + e.message);
+    try {
+      const bak = LB_FILE + ".corrupt-" + Date.now();
+      fs.renameSync(LB_FILE, bak);
+      logServer("leaderboard corrupt file moved to " + bak);
+    } catch (e2) { /* 无法备份时保留原文件，内存从空榜开始，等下次写入 */ }
+    return emptyLeaderboard();
+  }
+}
+
+function saveLeaderboard() {
+  const tmp = LB_FILE + ".tmp";
+  try {
+    fs.mkdirSync(path.dirname(LB_FILE), { recursive: true });
+    fs.writeFileSync(tmp, JSON.stringify(lb, null, 2));
+    fs.renameSync(tmp, LB_FILE);
+  } catch (e) {
+    logServer("leaderboard save failed: " + e.message);
+    try { fs.unlinkSync(tmp); } catch (e2) { /* noop */ }
+  }
+}
+
+const lb = loadLeaderboard();
+const scoredGames = new WeakSet(); // 同一局只记一次（rematch 是新 game 对象）
+
+// 终局权威提交：服务器用 room.game（终局状态）调 scoreboard.boardsFor，人类座各提各的，AI 不提。
+function recordRoomResult(room) {
+  const g = room.game;
+  if (!g || !g.ended || scoredGames.has(g)) return;
+  scoredGames.add(g);
+  const participants = room.participants || [];
+  const ts = Date.now();
+  let changed = false;
+  participants.forEach((pt) => {
+    const rows = S.boardsFor(g, pt.playerId);
+    rows.forEach((row) => {
+      if (!S.ENABLED_BOARDS.includes(row.board)) return;
+      if (!S.scoreInRange(row.score)) { logServer("leaderboard skip out-of-range score (board " + row.board + ")"); return; }
+      const key = String(row.board);
+      const board = lb.boards[key] || (lb.boards[key] = { entries: {} });
+      if (!board.entries || typeof board.entries !== "object") board.entries = {};
+      const prev = board.entries[pt.token];
+      const next = S.bestEntry(prev, { score: row.score, note: row.note, nickname: pt.nickname || "玩家", ts: ts });
+      if (next !== prev) { board.entries[pt.token] = next; changed = true; }
+    });
+  });
+  if (changed) {
+    saveLeaderboard();
+    logServer("leaderboard recorded " + participants.length + " participant(s) from room " + room.code);
+  }
+}
 
 /* ---------- 房间 ---------- */
 
@@ -65,6 +131,7 @@ function makeRoom(creatorName, seatCount) {
     sse: new Map(), // token -> res
     turnTimer: null,
     aiTimer: null,
+    participants: [], // 开局时的人类座快照（playerId / token / nickname），终局按它记榜
     turnMs: TURN_MS,
     graceMs: GRACE_MS,
     lastClientAt: Date.now(),
@@ -250,6 +317,7 @@ function aiStep(room) {
     logServer("aiStep error: " + e.message);
   }
   if (g.ended) room.status = "over";
+  if (g.ended) recordRoomResult(room);
   broadcastAll(room);
   pump(room);
 }
@@ -270,6 +338,7 @@ function autoStep(room) {
     logServer("autoStep error: " + e.message);
   }
   if (g.ended) room.status = "over";
+  if (g.ended) recordRoomResult(room);
   broadcastAll(room);
   pump(room);
 }
@@ -318,6 +387,7 @@ function applyAct(room, seat, act, payload) {
       credits: payload.credits || 3,
       anteRaise: !!payload.anteRaise
     });
+    room.participants = room.seats.filter((s) => !!s.token).map((s) => ({ playerId: s.playerId, token: s.token, nickname: s.name || "玩家" }));
     room.status = "playing";
     broadcastSnap(room);
     pump(room);
@@ -410,6 +480,7 @@ function applyAct(room, seat, act, payload) {
         return { name: AI_NAMES[pers], isAI: true, personality: pers };
       });
       room.game = R.createGame({ players: players, maxRounds: g.maxRounds, credits: g.startCredits, anteRaise: g.anteRaise });
+      room.participants = room.seats.filter((s) => !!s.token).map((s) => ({ playerId: s.playerId, token: s.token, nickname: s.name || "玩家" }));
       room.status = "playing";
       broadcastSnap(room);
       pump(room);
@@ -419,6 +490,7 @@ function applyAct(room, seat, act, payload) {
       return { error: "未知动作：" + act };
   }
   if (g.ended) room.status = "over";
+  if (g.ended) recordRoomResult(room);
   broadcastAll(room);
   pump(room);
   return { ok: true };
@@ -458,6 +530,30 @@ const server = http.createServer(async (req, res) => {
   const p = u.pathname;
 
   if (req.method === "GET" && p === "/api/ping") return sendJson(res, 200, { ok: true, v: 1 });
+
+  // 自建榜读取：GET /api/leaderboard?board=1&period=all[&limit=10][&token=<房间 token>]
+  // 返回 { total, list:[{rank,nickname,score,note}], my:{ranked,rank,score,note} }；token 只用于定位「我的名次」，永不回显。
+  if (req.method === "GET" && p === "/api/leaderboard") {
+    const boardRaw = u.searchParams.get("board");
+    const board = boardRaw == null || boardRaw === "" ? 1 : Number(boardRaw);
+    if (!Number.isInteger(board) || board < S.BOARD_MIN || board > S.BOARD_MAX) return sendJson(res, 400, { error: "invalid board" });
+    const periodRaw = u.searchParams.get("period");
+    const period = periodRaw == null || periodRaw === "" ? "all" : periodRaw;
+    if (!S.PERIODS.includes(period)) return sendJson(res, 400, { error: "invalid period" });
+    let limit = parseInt(u.searchParams.get("limit") || "10", 10);
+    if (!Number.isFinite(limit) || limit < 1) limit = 10;
+    if (limit > 100) limit = 100;
+    const b = lb.boards[String(board)] || { entries: {} };
+    const ranked = S.rankEntries(b.entries || {}, period, Date.now());
+    const list = ranked.slice(0, limit).map((r) => ({ rank: r.rank, nickname: r.nickname, score: r.score, note: r.note }));
+    const token = u.searchParams.get("token") || "";
+    let my = { ranked: false, rank: 0, score: 0, note: "" };
+    if (token) {
+      const hit = ranked.find((r) => r.token === token);
+      if (hit) my = { ranked: true, rank: hit.rank, score: hit.score, note: hit.note };
+    }
+    return sendJson(res, 200, { total: ranked.length, list: list, my: my });
+  }
 
   if (req.method === "POST" && p === "/api/room/create") {
     let body;
@@ -557,6 +653,14 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "GET") {
     let file = path.normalize(path.join(HERE, decodeURIComponent(p)));
     if (!file.startsWith(HERE)) { res.writeHead(403); res.end(); return; }
+    // 榜单文件含 token / 昵称：绝不静态托管（默认 leaderboard.json 或 --lb-file 自定义名）
+    const lbBase = path.basename(LB_FILE);
+    if (path.resolve(file) === LB_FILE || path.basename(file) === "leaderboard.json" ||
+        path.basename(file) === lbBase || path.basename(file) === lbBase + ".tmp" || path.basename(file).startsWith(lbBase + ".corrupt-")) {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("not found");
+      return;
+    }
     if (p === "/" || p === "") file = path.join(HERE, "index.html");
     fs.readFile(file, (err, buf) => {
       if (err) { res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" }); res.end("not found"); return; }
@@ -585,5 +689,6 @@ server.listen(PORT, HOST, () => {
   const addr = server.address();
   console.log("LISTENING " + addr.port + " host " + HOST);
   console.log("turn-ms " + TURN_MS + " · grace-ms " + GRACE_MS);
+  console.log("leaderboard file " + LB_FILE);
   if (HOST !== "127.0.0.1") console.log("提示：已绑全网卡，仅限可信局域网使用；公网请置后反向代理/隧道。仅本机：--host 127.0.0.1");
 });
